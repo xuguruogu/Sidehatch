@@ -15,16 +15,11 @@ final class SidehatchAppDelegate: NSObject, NSApplicationDelegate {
     private var countdownTimer: Timer?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        let store = SealedPolicyStore()
-        if CodeSignatureStabilizer.stabilizeAndRelaunchIfAdHoc(policyStore: store) {
-            NSApp.terminate(nil)
-            return
-        }
-
         NSApp.applicationIconImage = IconRenderer.fullColorAppIcon()
         installStandardEditAndWindowMenu()
 
         let layout = AirlockLayout()
+        let store = SealedPolicyStore()
 
         do {
             engine = try ExecutionEngine(policyStore: store, layout: layout)

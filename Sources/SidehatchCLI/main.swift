@@ -5,23 +5,25 @@ import SidehatchCore
 private enum ShimDispatcher {
     static let remoteGitSubcommands: Set<String> = ["fetch", "pull", "push", "ls-remote", "clone"]
 
-    static func execRealBinary(named name: String, argv: [String], excludingDir: String) -> Never {
+    static func resolveRealBinaryPath(named name: String, excludingDir: String) -> String {
         let searchPaths = (ProcessInfo.processInfo.environment["PATH"] ?? "")
             .split(separator: ":")
             .map(String.init)
             + ExecutionEngine.defaultSearchDirectories().map(\.path)
 
         let excludedCanonical = PathUtils.canonicalPath(excludingDir)
-        var resolvedPath: String?
         for dir in searchPaths {
             if PathUtils.canonicalPath(dir) == excludedCanonical { continue }
             let candidate = URL(fileURLWithPath: dir).appendingPathComponent(name).path
             if FileManager.default.isExecutableFile(atPath: candidate) {
-                resolvedPath = candidate
-                break
+                return candidate
             }
         }
-        let target = resolvedPath ?? ExecutionEngine.resolveSystemTool(name)
+        return ExecutionEngine.resolveSystemTool(name)
+    }
+
+    static func execRealBinary(named name: String, argv: [String], excludingDir: String) -> Never {
+        let target = resolveRealBinaryPath(named: name, excludingDir: excludingDir)
         var cArgs: [UnsafeMutablePointer<CChar>?] = ([target] + argv).map { strdup($0) }
         cArgs.append(nil)
         execv(target, &cArgs)
@@ -66,8 +68,8 @@ private enum ShimDispatcher {
             if !isRemote {
                 execRealBinary(named: "git", argv: args, excludingDir: layout.shimsDir.path)
             }
-            let req = AirlockRequest(kind: .git, cwd: cwd, timeoutSeconds: 300, gitArgs: args)
-            return emitAndReturn(AirlockClient.send(req, layout: layout))
+            let realGit = resolveRealBinaryPath(named: "git", excludingDir: layout.shimsDir.path)
+            return emitAndReturn(GitRelay.execute(rawGitArgs: args, callerCwd: cwd, realGitPath: realGit, layout: layout))
         }
 
         if invokedName == "python3" || invokedName == "python" {
@@ -193,8 +195,8 @@ private func runDirectCLI(args: [String], layout: AirlockLayout) -> Int32 {
             fputs("usage: sidehatch git [-C <repo>] <subcommand> [args...]\n", stderr)
             return 2
         }
-        let req = AirlockRequest(kind: .git, cwd: cwd, timeoutSeconds: 300, gitArgs: rest)
-        return emitAndReturn(AirlockClient.send(req, layout: layout))
+        let realGit = ShimDispatcher.resolveRealBinaryPath(named: "git", excludingDir: layout.shimsDir.path)
+        return emitAndReturn(GitRelay.execute(rawGitArgs: rest, callerCwd: cwd, realGitPath: realGit, layout: layout))
 
     case "http":
         guard rest.count >= 3 else {

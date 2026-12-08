@@ -107,9 +107,10 @@ extension ExecutionEngine {
             return AirlockResponse(ok: false, exitCode: 2, stderr: "Sidehatch git: could not verify target remote host in \(baseDir).\n")
         }
 
+        let isInternalRelayPath = PathUtils.isInsideDirectory(baseDir, directory: layout.baseDir.path)
         guard let matchedProfile = gitProfiles.first(where: { prof in
             let hostsOK = requiredHosts.allSatisfy { HostMatcher.matches(host: $0, patterns: prof.allowedHosts) }
-            let pathOK = PathUtils.isSafeWorkspacePath(baseDir, allowedRoots: prof.workspaceRoots).ok
+            let pathOK = isInternalRelayPath || PathUtils.isSafeWorkspacePath(baseDir, allowedRoots: prof.workspaceRoots).ok
             return hostsOK && pathOK
         }) else {
             let summary = "git \(subcmd) (\(requiredHosts.joined(separator: ",")))"
