@@ -198,7 +198,7 @@ extension ExecutionEngine {
                 return AirlockResponse(
                     ok: false,
                     exitCode: 2,
-                    stderr: "Sidehatch http: secret '\(auth.secretName)' is not stored in macOS Keychain yet. Configure it in Sidehatch menu bar.\n"
+                    stderr: "Sidehatch http: secret '\(auth.secretName)' is not stored in Sidehatch Encrypted Vault yet. Configure it in Sidehatch Preferences.\n"
                 )
             }
             let headerVal = auth.valueTemplate.replacingOccurrences(of: "{{secret}}", with: secret)

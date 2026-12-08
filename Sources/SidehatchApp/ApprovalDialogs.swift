@@ -71,7 +71,7 @@ public final class NativeApprovalController: ApprovalDelegate, @unchecked Sendab
                     summaryLines.append("  Base Endpoint   : \(base)")
                 }
                 if let auth = p.auth {
-                    summaryLines.append("  Auth Header     : \(auth.headerName)  (Keychain: \(auth.secretName))")
+                    summaryLines.append("  Auth Header     : \(auth.headerName)  (Vault: \(auth.secretName))")
                 }
                 if !p.allowedDirectories.isEmpty {
                     summaryLines.append("  Script Folders  : \(p.allowedDirectories.joined(separator: ", "))")
@@ -80,7 +80,7 @@ public final class NativeApprovalController: ApprovalDelegate, @unchecked Sendab
                     summaryLines.append("  Executables     : \(p.allowedExecutables.joined(separator: ", "))")
                 }
                 if !p.envSecrets.isEmpty {
-                    let mappings = p.envSecrets.map { "\($0.key) <- Keychain:\($0.value)" }.sorted().joined(separator: ", ")
+                    let mappings = p.envSecrets.map { "\($0.key) <- Vault:\($0.value)" }.sorted().joined(separator: ", ")
                     summaryLines.append("  Injected Env    : \(mappings)")
                 }
                 summaryLines.append("  Write Support   : \(p.allowWrites ? "Read + Write (gated by Write Mode)" : "Read-Only")")
@@ -124,14 +124,14 @@ public final class NativeApprovalController: ApprovalDelegate, @unchecked Sendab
                 box.alignment = .leading
                 box.spacing = 4
 
-                let statusTag = alreadyInKeychain ? " (Already stored in Keychain)" : ""
-                let label = NSTextField(labelWithString: "Keychain Secret '\(spec.secretName)'\(statusTag) — \(spec.description)")
+                let statusTag = alreadyInKeychain ? " (Already stored in Vault)" : ""
+                let label = NSTextField(labelWithString: "Vault Secret '\(spec.secretName)'\(statusTag) — \(spec.description)")
                 label.font = NSFont.systemFont(ofSize: 12, weight: .medium)
                 box.addArrangedSubview(label)
 
                 var checkbox: NSButton?
                 if !alreadyInKeychain, hintedVal != nil {
-                    let cb = NSButton(checkboxWithTitle: "Import existing local credential into macOS Keychain automatically", target: nil, action: nil)
+                    let cb = NSButton(checkboxWithTitle: "Import existing local credential into Sidehatch Encrypted Vault automatically", target: nil, action: nil)
                     cb.state = .on
                     box.addArrangedSubview(cb)
                     checkbox = cb
@@ -141,11 +141,11 @@ public final class NativeApprovalController: ApprovalDelegate, @unchecked Sendab
                 field.translatesAutoresizingMaskIntoConstraints = false
                 field.widthAnchor.constraint(equalToConstant: 510).isActive = true
                 if alreadyInKeychain {
-                    field.placeholderString = "Leave blank to keep current Keychain value, or paste new token to rotate"
+                    field.placeholderString = "Leave blank to keep current Vault value, or paste new token to rotate"
                 } else if hintedVal != nil {
                     field.placeholderString = "Optional: paste manually here to override imported local credential"
                 } else {
-                    field.placeholderString = "Paste secret token here (encrypted directly into macOS Keychain)"
+                    field.placeholderString = "Paste secret token here (encrypted with AES-256-GCM in Host Vault)"
                 }
                 box.addArrangedSubview(field)
                 container.addArrangedSubview(box)
@@ -208,8 +208,8 @@ public final class NativeApprovalController: ApprovalDelegate, @unchecked Sendab
         let alert = NSAlert()
         alert.alertStyle = .informational
         alert.icon = IconRenderer.fullColorAppIcon(dimension: 128)
-        alert.messageText = "Save or Rotate Keychain Secret"
-        alert.informativeText = "Secrets are stored encrypted in your macOS login Keychain under service 'dev.sidehatch.secrets' and never exposed to AI agents."
+        alert.messageText = "Save or Rotate Vault Secret"
+        alert.informativeText = "Secrets are encrypted with AES-256-GCM in Sidehatch's host-isolated vault (0700/0600, zero Keychain popups) and never exposed to AI agents."
 
         let stack = NSStackView(frame: NSRect(x: 0, y: 0, width: 400, height: 68))
         stack.orientation = .vertical
@@ -225,7 +225,7 @@ public final class NativeApprovalController: ApprovalDelegate, @unchecked Sendab
         stack.addArrangedSubview(valueField)
         alert.accessoryView = stack
 
-        alert.addButton(withTitle: "Save to Keychain")
+        alert.addButton(withTitle: "Save to Vault")
         alert.addButton(withTitle: "Cancel")
 
         if alert.runModal() == .alertFirstButtonReturn {

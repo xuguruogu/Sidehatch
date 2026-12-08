@@ -63,6 +63,23 @@ public final class ExecutionEngine: @unchecked Sendable {
         }
 
         self._recentAudits = Self.loadHistoricalAudits(from: layout.auditLogURL, limit: Self.maxInMemoryAudits)
+        Self.hydratePreviouslyApprovedHintsIfNeeded(policyStore: policyStore, layout: layout)
+    }
+
+    private static func hydratePreviouslyApprovedHintsIfNeeded(policyStore: SealedPolicyStore, layout: AirlockLayout) {
+        let importedURL = layout.baseDir.appendingPathComponent("bootstrap-proposal.imported.json")
+        guard let data = try? Data(contentsOf: importedURL),
+              let proposal = try? JSONDecoder().decode(PolicyProposal.self, from: data) else {
+            return
+        }
+        let existing = Set((try? policyStore.secretBackend.listAccounts(service: SecretVaultConstants.secretsService)) ?? [])
+        for spec in proposal.requestedSecrets where !existing.contains(spec.secretName) {
+            if let hint = spec.hostImportHint,
+               let resolved = HostCredentialImporter.resolveHint(hint),
+               !resolved.isEmpty {
+                try? policyStore.setStringSecret(resolved, name: spec.secretName)
+            }
+        }
     }
 
     private static func loadHistoricalAudits(from url: URL, limit: Int) -> [AuditEntry] {

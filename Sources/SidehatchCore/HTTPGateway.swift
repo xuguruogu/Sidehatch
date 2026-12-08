@@ -27,6 +27,36 @@ private final class RedirectHostGuard: NSObject, URLSessionTaskDelegate {
         }
         completionHandler(updated)
     }
+
+    func urlSession(
+        _ session: URLSession,
+        didReceive challenge: URLAuthenticationChallenge,
+        completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
+    ) {
+        handleChallenge(challenge, completionHandler: completionHandler)
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        didReceive challenge: URLAuthenticationChallenge,
+        completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
+    ) {
+        handleChallenge(challenge, completionHandler: completionHandler)
+    }
+
+    private func handleChallenge(
+        _ challenge: URLAuthenticationChallenge,
+        completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
+    ) {
+        // Decline optional TLS client-certificate requests so CFNetwork never scans system/corporate
+        // keychains (such as tools.keychain) or prompts for private-key access on REST API calls.
+        if challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodClientCertificate {
+            completionHandler(.useCredential, nil)
+            return
+        }
+        completionHandler(.performDefaultHandling, nil)
+    }
 }
 
 public enum HTTPGateway {

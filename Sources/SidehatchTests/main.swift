@@ -288,6 +288,62 @@ func testRuntimePreferencesAndAuditPersistAcrossRestart() throws {
     print("[PASS] testRuntimePreferencesAndAuditPersistAcrossRestart")
 }
 
+func testHostVaultEncryptionAndSeamlessMigration() throws {
+    let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("sidehatch-vault-\(UUID().uuidString)", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+    // 1. Verify AES-256-GCM encryption at rest (zero plaintext leakage on disk) and persistence
+    let vault1 = HostVaultSecretBackend(directoryURL: tmpDir)
+    let rawSecret = "super-sensitive-api-token-value-98765"
+    try vault1.setSecret(Data(rawSecret.utf8), account: "demo_pat")
+
+    let onDiskBytes = try Data(contentsOf: vault1.vaultFileURL)
+    let rawLeakCheck = String(decoding: onDiskBytes, as: UTF8.self)
+    check(!rawLeakCheck.contains("super-sensitive") && !rawLeakCheck.contains("demo_pat"), "ciphertext on disk must not expose plaintext secret or account")
+
+    let vault2 = HostVaultSecretBackend(directoryURL: tmpDir)
+    let loadedData = try vault2.getSecret(account: "demo_pat")
+    check(loadedData.flatMap { String(data: $0, encoding: .utf8) } == rawSecret, "AES-256-GCM decrypt round-trip across instances")
+    let accounts = try vault2.listAccounts()
+    check(accounts == ["demo_pat"], "listAccounts round-trip")
+    try vault2.deleteSecret(account: "demo_pat")
+    let deleted = try vault2.getSecret(account: "demo_pat")
+    check(deleted == nil, "deleteSecret round-trip")
+
+    // 2. Verify one-time zero-popup migration from legacy policy file into HostVault, followed by strict HMAC tamper enforcement
+    let migDir = FileManager.default.temporaryDirectory.appendingPathComponent("sidehatch-mig-\(UUID().uuidString)", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: migDir) }
+    let policyFile = migDir.appendingPathComponent("policies.sealed.json")
+
+    let legacyBackend = InMemorySecretBackend()
+    let legacyStore = SealedPolicyStore(fileURL: policyFile, secretBackend: legacyBackend)
+    try legacyStore.save(PolicyStoreData(profiles: [
+        CapabilityProfile(id: "migrated-git", displayName: "Migrated Git", kind: .git, allowedHosts: ["github.com"])
+    ]))
+
+    // Fresh HostVault in migDir has no seal key yet -> must migrate seamlessly without Keychain prompt
+    let hostVaultStore = SealedPolicyStore(fileURL: policyFile)
+    let migrated = try hostVaultStore.load()
+    check(migrated.profiles.first?.id == "migrated-git", "migrated existing profiles seamlessly into HostVault")
+
+    // Now that HostVault seal key exists, any unauthorized disk edit MUST trigger tamperDetected
+    var rawEnvelope = try JSONSerialization.jsonObject(with: Data(contentsOf: policyFile)) as! [String: String]
+    let forged = try JSONEncoder().encode(PolicyStoreData(profiles: [
+        CapabilityProfile(id: "forged-after-mig", displayName: "Forged", kind: .git, allowedHosts: ["bad.invalid"])
+    ]))
+    rawEnvelope["payloadBase64"] = forged.base64EncodedString()
+    try JSONSerialization.data(withJSONObject: rawEnvelope).write(to: policyFile)
+
+    var detectedTamper = false
+    do {
+        _ = try hostVaultStore.load()
+    } catch PolicyStoreError.tamperDetected {
+        detectedTamper = true
+    }
+    check(detectedTamper, "HMAC tamper protection must remain strictly active after migration")
+    print("[PASS] testHostVaultEncryptionAndSeamlessMigration")
+}
+
 do {
     testHostMatcherAndGitURLParsing()
     testGitFlagAllowlist()
@@ -295,7 +351,8 @@ do {
     try testFIFOAirlockRoundTripWriteValveAndProposal()
     try testDomainFenceProxyBlocksUnauthorizedHost()
     try testRuntimePreferencesAndAuditPersistAcrossRestart()
-    print("ALL 6 SIDEHATCH TEST SUITES PASSED")
+    try testHostVaultEncryptionAndSeamlessMigration()
+    print("ALL 7 SIDEHATCH TEST SUITES PASSED")
 } catch {
     fputs("FAIL: uncaught error: \(error)\n", stderr)
     exit(1)

@@ -12,7 +12,7 @@ public enum PreferencesPaneID: String, CaseIterable {
         switch self {
         case .general: return "General"
         case .profiles: return "Whitelist"
-        case .secrets: return "Keychain Secrets"
+        case .secrets: return "Secrets Vault"
         }
     }
 
@@ -518,7 +518,7 @@ public final class PreferencesWindowController: NSWindowController, NSToolbarDel
 
     private func buildSecretsView() -> NSView {
         let root = NSView()
-        let caption = NSTextField(labelWithString: "API tokens remain encrypted in your macOS login Keychain (dev.sidehatch.secrets). Sidehatch injects headers or environment credentials on the host side without exposing plaintext secrets to AI agents.")
+        let caption = NSTextField(labelWithString: "API tokens are encrypted with AES-256-GCM inside Sidehatch's host-isolated vault (0700/0600, zero Keychain popups). Sidehatch injects credentials on the host side without exposing plaintext secrets to AI agents.")
         caption.font = NSFont.systemFont(ofSize: 12)
         caption.textColor = .secondaryLabelColor
         caption.lineBreakMode = .byWordWrapping
@@ -538,7 +538,7 @@ public final class PreferencesWindowController: NSWindowController, NSToolbarDel
         secretsTable.dataSource = self
 
         let c1 = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("secret_name"))
-        c1.title = "Keychain Secret Name"
+        c1.title = "Secret Name"
         c1.width = 230
         c1.minWidth = 140
 
@@ -682,7 +682,7 @@ public final class PreferencesWindowController: NSWindowController, NSToolbarDel
                 }.map(\.displayName)
                 if refs.isEmpty {
                     cell.textColor = .tertiaryLabelColor
-                    cell.stringValue = "Stored in Keychain (not currently bound to a profile)"
+                    cell.stringValue = "Encrypted in Host Vault (not currently bound to a profile)"
                 } else {
                     cell.textColor = .secondaryLabelColor
                     cell.stringValue = refs.joined(separator: ", ")
@@ -862,7 +862,7 @@ public final class PreferencesWindowController: NSWindowController, NSToolbarDel
         let kindPopup = NSPopUpButton(frame: NSRect(x: 0, y: 0, width: 440, height: 26), pullsDown: false)
         kindPopup.addItems(withTitles: [
             "Git Remote Host (fetch / pull / push)",
-            "HTTPS API Gateway (Keychain header injection)",
+            "HTTPS API Gateway (Encrypted Vault header injection)",
             "Script Directory (proxied-exec domain fence)"
         ])
 
@@ -995,8 +995,8 @@ public final class PreferencesWindowController: NSWindowController, NSToolbarDel
         let confirm = NSAlert()
         confirm.alertStyle = .warning
         confirm.icon = IconRenderer.fullColorAppIcon(dimension: 128)
-        confirm.messageText = "Delete Keychain Secret '\(name)'?"
-        confirm.informativeText = "This permanently removes '\(name)' from your macOS login Keychain."
+        confirm.messageText = "Delete Secret '\(name)'?"
+        confirm.informativeText = "This permanently removes '\(name)' from Sidehatch's encrypted Host Vault."
         confirm.addButton(withTitle: "Delete")
         confirm.addButton(withTitle: "Cancel")
         guard confirm.runModal() == .alertFirstButtonReturn else { return }
