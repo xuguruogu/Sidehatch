@@ -1,0 +1,54 @@
+{
+  "id": "example-github-ci",
+  "reason": "Allow Git sync with GitHub, authenticated GitHub REST calls, and domain-fenced CI helper scripts",
+  "requestedSecrets": [
+    {
+      "secretName": "github_pat",
+      "description": "Personal Access Token for GitHub REST API"
+    }
+  ],
+  "profiles": [
+    {
+      "id": "github-git",
+      "displayName": "GitHub Git Sync",
+      "enabled": true,
+      "allowWrites": true,
+      "kind": "git",
+      "allowedHosts": ["github.com"],
+      "workspaceRoots": ["~/Documents", "/tmp"],
+      "readPostPathPatterns": [],
+      "allowedOutputRoots": ["/tmp", "~/Downloads"],
+      "allowedDirectories": [],
+      "allowedExecutables": [],
+      "blockedFilenames": [],
+      "envSecrets": {},
+      "envFiles": [],
+      "writeKeywords": ["push"],
+      "enforceChildSandbox": true
+    },
+    {
+      "id": "github-api",
+      "displayName": "GitHub REST API",
+      "enabled": true,
+      "allowWrites": true,
+      "kind": "http",
+      "allowedHosts": ["api.github.com"],
+      "workspaceRoots": [],
+      "baseURL": "https://api.github.com",
+      "auth": {
+        "headerName": "Authorization",
+        "valueTemplate": "Bearer {{secret}}",
+        "secretName": "github_pat"
+      },
+      "readPostPathPatterns": ["/graphql"],
+      "allowedOutputRoots": ["/tmp", "~/Downloads"],
+      "allowedDirectories": [],
+      "allowedExecutables": [],
+      "blockedFilenames": [],
+      "envSecrets": {},
+      "envFiles": [],
+      "writeKeywords": [],
+      "enforceChildSandbox": true
+    }
+  ]
+}

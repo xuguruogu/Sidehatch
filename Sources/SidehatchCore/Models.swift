@@ -1,0 +1,439 @@
+import Foundation
+
+public enum AccessTier: String, Codable, Sendable {
+    case read
+    case write
+}
+
+public enum ProfileKind: String, Codable, Sendable {
+    case git
+    case http
+    case proxiedExec = "proxied-exec"
+}
+
+public struct AuthHeaderSpec: Codable, Equatable, Sendable {
+    public var headerName: String
+    public var valueTemplate: String
+    public var secretName: String
+
+    public init(headerName: String, valueTemplate: String = "{{secret}}", secretName: String) {
+        self.headerName = headerName
+        self.valueTemplate = valueTemplate
+        self.secretName = secretName
+    }
+}
+
+public struct CapabilityProfile: Codable, Equatable, Sendable, Identifiable {
+    public var id: String
+    public var displayName: String
+    public var enabled: Bool
+    public var allowWrites: Bool
+    public var kind: ProfileKind
+    public var allowedHosts: [String]
+
+    // Git settings
+    public var workspaceRoots: [String]
+
+    // HTTP settings
+    public var baseURL: String?
+    public var auth: AuthHeaderSpec?
+    public var readPostPathPatterns: [String]
+    public var allowedOutputRoots: [String]
+
+    // Proxied-exec settings
+    public var allowedDirectories: [String]
+    public var allowedExecutables: [String]
+    public var blockedFilenames: [String]
+    public var envSecrets: [String: String]
+    public var envFiles: [String]
+    public var writeKeywords: [String]
+    public var enforceChildSandbox: Bool
+
+    public init(
+        id: String,
+        displayName: String,
+        enabled: Bool = true,
+        allowWrites: Bool = true,
+        kind: ProfileKind,
+        allowedHosts: [String],
+        workspaceRoots: [String] = ["~/Documents", "/tmp"],
+        baseURL: String? = nil,
+        auth: AuthHeaderSpec? = nil,
+        readPostPathPatterns: [String] = [],
+        allowedOutputRoots: [String] = ["/tmp", "~/Downloads", "~/Documents"],
+        allowedDirectories: [String] = [],
+        allowedExecutables: [String] = [],
+        blockedFilenames: [String] = ["hot_reload.py"],
+        envSecrets: [String: String] = [:],
+        envFiles: [String] = [],
+        writeKeywords: [String] = [
+            "push", "create", "delete", "remove", "update", "merge",
+            "start", "stop", "retry", "review", "upload", "publish",
+            "branch-create", "mr-create", "mr-merge", "mr-comment", "mr-review"
+        ],
+        enforceChildSandbox: Bool = true
+    ) {
+        self.id = id
+        self.displayName = displayName
+        self.enabled = enabled
+        self.allowWrites = allowWrites
+        self.kind = kind
+        self.allowedHosts = allowedHosts
+        self.workspaceRoots = workspaceRoots
+        self.baseURL = baseURL
+        self.auth = auth
+        self.readPostPathPatterns = readPostPathPatterns
+        self.allowedOutputRoots = allowedOutputRoots
+        self.allowedDirectories = allowedDirectories
+        self.allowedExecutables = allowedExecutables
+        self.blockedFilenames = blockedFilenames
+        self.envSecrets = envSecrets
+        self.envFiles = envFiles
+        self.writeKeywords = writeKeywords
+        self.enforceChildSandbox = enforceChildSandbox
+    }
+}
+
+public struct PolicyStoreData: Codable, Equatable, Sendable {
+    public var version: Int
+    public var bootInReadOnly: Bool
+    public var rememberWriteModeAcrossRestarts: Bool
+    public var persistedMasterActive: Bool
+    public var persistedWriteMode: String
+    public var persistedWriteUntil: TimeInterval?
+    public var classicCaffeineClick: Bool
+    public var promptOnLockedWrite: Bool
+    public var profiles: [CapabilityProfile]
+
+    public init(
+        version: Int = 2,
+        bootInReadOnly: Bool = false,
+        rememberWriteModeAcrossRestarts: Bool = true,
+        persistedMasterActive: Bool = true,
+        persistedWriteMode: String = "locked",
+        persistedWriteUntil: TimeInterval? = nil,
+        classicCaffeineClick: Bool = false,
+        promptOnLockedWrite: Bool = true,
+        profiles: [CapabilityProfile] = []
+    ) {
+        self.version = version
+        self.bootInReadOnly = bootInReadOnly
+        self.rememberWriteModeAcrossRestarts = rememberWriteModeAcrossRestarts
+        self.persistedMasterActive = persistedMasterActive
+        self.persistedWriteMode = persistedWriteMode
+        self.persistedWriteUntil = persistedWriteUntil
+        self.classicCaffeineClick = classicCaffeineClick
+        self.promptOnLockedWrite = promptOnLockedWrite
+        self.profiles = profiles
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case version
+        case bootInReadOnly
+        case rememberWriteModeAcrossRestarts
+        case persistedMasterActive
+        case persistedWriteMode
+        case persistedWriteUntil
+        case classicCaffeineClick
+        case promptOnLockedWrite
+        case profiles
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.version = try c.decodeIfPresent(Int.self, forKey: .version) ?? 2
+        self.bootInReadOnly = try c.decodeIfPresent(Bool.self, forKey: .bootInReadOnly) ?? false
+        self.rememberWriteModeAcrossRestarts = try c.decodeIfPresent(Bool.self, forKey: .rememberWriteModeAcrossRestarts) ?? true
+        self.persistedMasterActive = try c.decodeIfPresent(Bool.self, forKey: .persistedMasterActive) ?? true
+        self.persistedWriteMode = try c.decodeIfPresent(String.self, forKey: .persistedWriteMode) ?? "indefinite"
+        self.persistedWriteUntil = try c.decodeIfPresent(TimeInterval.self, forKey: .persistedWriteUntil)
+        self.classicCaffeineClick = try c.decodeIfPresent(Bool.self, forKey: .classicCaffeineClick) ?? false
+        self.promptOnLockedWrite = try c.decodeIfPresent(Bool.self, forKey: .promptOnLockedWrite) ?? true
+        self.profiles = try c.decodeIfPresent([CapabilityProfile].self, forKey: .profiles) ?? []
+    }
+}
+
+public struct ProposedSecretSpec: Codable, Equatable, Sendable {
+    public var secretName: String
+    public var description: String
+    public var hostImportHint: String?
+
+    public init(secretName: String, description: String, hostImportHint: String? = nil) {
+        self.secretName = secretName
+        self.description = description
+        self.hostImportHint = hostImportHint
+    }
+}
+
+public struct PolicyProposal: Codable, Equatable, Sendable {
+    public var id: String
+    public var reason: String
+    public var cwd: String?
+    public var requestedSecrets: [ProposedSecretSpec]
+    public var profiles: [CapabilityProfile]
+
+    public init(
+        id: String = UUID().uuidString,
+        reason: String,
+        cwd: String? = nil,
+        requestedSecrets: [ProposedSecretSpec] = [],
+        profiles: [CapabilityProfile]
+    ) {
+        self.id = id
+        self.reason = reason
+        self.cwd = cwd
+        self.requestedSecrets = requestedSecrets
+        self.profiles = profiles
+    }
+}
+
+public enum WriteValveState: Equatable, Sendable {
+    case locked
+    case timed(until: Date)
+    case indefinite
+
+    public func isUnlocked(at now: Date = Date()) -> Bool {
+        switch self {
+        case .locked:
+            return false
+        case .timed(let until):
+            return now < until
+        case .indefinite:
+            return true
+        }
+    }
+
+    public func manifestLabel(at now: Date = Date()) -> String {
+        switch self {
+        case .locked:
+            return "locked"
+        case .timed(let until):
+            if now >= until { return "locked" }
+            let remaining = Int(until.timeIntervalSince(now))
+            return "unlocked_for_\(remaining)s"
+        case .indefinite:
+            return "indefinite"
+        }
+    }
+
+    public func persistedRepresentation() -> (mode: String, until: TimeInterval?) {
+        switch self {
+        case .locked:
+            return ("locked", nil)
+        case .timed(let until):
+            return ("timed", until.timeIntervalSince1970)
+        case .indefinite:
+            return ("indefinite", nil)
+        }
+    }
+
+    public static func fromPersisted(mode: String, until: TimeInterval?, now: Date = Date()) -> WriteValveState {
+        switch mode {
+        case "indefinite":
+            return .indefinite
+        case "timed":
+            if let ts = until {
+                let date = Date(timeIntervalSince1970: ts)
+                if date > now {
+                    return .timed(until: date)
+                }
+            }
+            return .locked
+        default:
+            return .locked
+        }
+    }
+}
+
+public struct PublicProfileSummary: Codable, Equatable, Sendable {
+    public var id: String
+    public var displayName: String
+    public var enabled: Bool
+    public var allowWrites: Bool
+    public var kind: ProfileKind
+    public var allowedHosts: [String]
+    public var baseURL: String?
+    public var allowedDirectories: [String]
+    public var allowedExecutables: [String]
+
+    public init(from profile: CapabilityProfile, homeDir: String) {
+        self.id = profile.id
+        self.displayName = profile.displayName
+        self.enabled = profile.enabled
+        self.allowWrites = profile.allowWrites
+        self.kind = profile.kind
+        self.allowedHosts = profile.allowedHosts
+        self.baseURL = profile.baseURL
+        self.allowedDirectories = profile.allowedDirectories.map { PathUtils.expandTilde($0, homeDir: homeDir) }
+        self.allowedExecutables = profile.allowedExecutables.map { PathUtils.expandTilde($0, homeDir: homeDir) }
+    }
+}
+
+public struct PublicManifest: Codable, Equatable, Sendable {
+    public var version: Int
+    public var updatedAt: TimeInterval
+    public var daemonPID: Int32
+    public var masterActive: Bool
+    public var writeValve: String
+    public var shimsDirectory: String
+    public var binDirectory: String
+    public var envScriptPath: String
+    public var profiles: [PublicProfileSummary]
+
+    public init(
+        version: Int = 2,
+        updatedAt: TimeInterval = Date().timeIntervalSince1970,
+        daemonPID: Int32,
+        masterActive: Bool,
+        writeValve: String,
+        shimsDirectory: String,
+        binDirectory: String,
+        envScriptPath: String,
+        profiles: [PublicProfileSummary]
+    ) {
+        self.version = version
+        self.updatedAt = updatedAt
+        self.daemonPID = daemonPID
+        self.masterActive = masterActive
+        self.writeValve = writeValve
+        self.shimsDirectory = shimsDirectory
+        self.binDirectory = binDirectory
+        self.envScriptPath = envScriptPath
+        self.profiles = profiles
+    }
+}
+
+public enum AirlockRequestKind: String, Codable, Sendable {
+    case ping
+    case status
+    case git
+    case http
+    case exec
+    case propose
+}
+
+public struct HTTPRequestPayload: Codable, Equatable, Sendable {
+    public var profileId: String
+    public var method: String
+    public var pathOrURL: String
+    public var headers: [String: String]
+    public var body: String?
+    public var outputPath: String?
+
+    public init(
+        profileId: String,
+        method: String,
+        pathOrURL: String,
+        headers: [String: String] = [:],
+        body: String? = nil,
+        outputPath: String? = nil
+    ) {
+        self.profileId = profileId
+        self.method = method
+        self.pathOrURL = pathOrURL
+        self.headers = headers
+        self.body = body
+        self.outputPath = outputPath
+    }
+}
+
+public struct ExecRequestPayload: Codable, Equatable, Sendable {
+    public var profileId: String?
+    public var executable: String
+    public var args: [String]
+
+    public init(profileId: String? = nil, executable: String, args: [String]) {
+        self.profileId = profileId
+        self.executable = executable
+        self.args = args
+    }
+}
+
+public struct AirlockRequest: Codable, Equatable, Sendable {
+    public var kind: AirlockRequestKind
+    public var cwd: String?
+    public var timeoutSeconds: Double
+    public var gitArgs: [String]?
+    public var http: HTTPRequestPayload?
+    public var exec: ExecRequestPayload?
+    public var proposal: PolicyProposal?
+
+    public init(
+        kind: AirlockRequestKind,
+        cwd: String? = nil,
+        timeoutSeconds: Double = 120,
+        gitArgs: [String]? = nil,
+        http: HTTPRequestPayload? = nil,
+        exec: ExecRequestPayload? = nil,
+        proposal: PolicyProposal? = nil
+    ) {
+        self.kind = kind
+        self.cwd = cwd
+        self.timeoutSeconds = timeoutSeconds
+        self.gitArgs = gitArgs
+        self.http = http
+        self.exec = exec
+        self.proposal = proposal
+    }
+}
+
+public struct AirlockResponse: Codable, Equatable, Sendable {
+    public var ok: Bool
+    public var exitCode: Int32
+    public var stdout: String
+    public var stderr: String
+
+    public init(ok: Bool, exitCode: Int32, stdout: String = "", stderr: String = "") {
+        self.ok = ok
+        self.exitCode = exitCode
+        self.stdout = stdout
+        self.stderr = stderr
+    }
+}
+
+public struct AuditEntry: Codable, Equatable, Sendable, Identifiable {
+    public var id: UUID
+    public var timestamp: Date
+    public var profileId: String
+    public var tier: AccessTier
+    public var allowed: Bool
+    public var durationMs: Int
+    public var summary: String
+    public var reason: String?
+
+    public init(
+        id: UUID = UUID(),
+        timestamp: Date = Date(),
+        profileId: String,
+        tier: AccessTier,
+        allowed: Bool,
+        durationMs: Int,
+        summary: String,
+        reason: String? = nil
+    ) {
+        self.id = id
+        self.timestamp = timestamp
+        self.profileId = profileId
+        self.tier = tier
+        self.allowed = allowed
+        self.durationMs = durationMs
+        self.summary = summary
+        self.reason = reason
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, timestamp, profileId, tier, allowed, durationMs, summary, reason
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        self.timestamp = try c.decode(Date.self, forKey: .timestamp)
+        self.profileId = try c.decode(String.self, forKey: .profileId)
+        self.tier = try c.decode(AccessTier.self, forKey: .tier)
+        self.allowed = try c.decode(Bool.self, forKey: .allowed)
+        self.durationMs = try c.decode(Int.self, forKey: .durationMs)
+        self.summary = try c.decode(String.self, forKey: .summary)
+        self.reason = try c.decodeIfPresent(String.self, forKey: .reason)
+    }
+}
