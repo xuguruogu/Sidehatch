@@ -109,15 +109,49 @@ extension ExecutionEngine {
         defer { activeProxy?.stop() }
 
         let actualBin = pythonScriptArg != nil ? ProcessRunner.resolveSystemTool("python3") : targetFileToVerify
+        let safeExecCwd = Self.selectExecWorkingDirectory(
+            requestedCwd: cwd,
+            args: req.args,
+            scriptPath: pythonScriptArg,
+            fallbackDir: layout.baseDir.path,
+            homeDir: home
+        )
         let res = ProcessRunner.runSubprocess(
             executable: actualBin,
             args: req.args,
-            cwd: cwd ?? home,
+            cwd: safeExecCwd,
             env: childEnv,
             timeout: timeout
         )
         let elapsed = Int(Date().timeIntervalSince(started) * 1000)
         recordAudit(AuditEntry(profileId: profile.id, tier: tier, allowed: res.exitCode == 0, durationMs: elapsed, summary: summary))
         return res
+    }
+
+    /// Avoid setting subprocess CWD inside macOS TCC-protected folders (`~/Documents`, `~/Desktop`, `~/Downloads`)
+    /// when executing standalone scripts/CLIs (e.g. under `~/.agents/skills/...`) whose arguments do not use relative paths.
+    private static func selectExecWorkingDirectory(
+        requestedCwd: String?,
+        args: [String],
+        scriptPath: String?,
+        fallbackDir: String,
+        homeDir: String
+    ) -> String {
+        guard let reqCwd = requestedCwd, !reqCwd.isEmpty else {
+            return fallbackDir
+        }
+        if !PathUtils.isInsideTCCProtectedHomeFolder(reqCwd, homeDir: homeDir) {
+            return reqCwd
+        }
+        if let script = scriptPath, PathUtils.isInsideTCCProtectedHomeFolder(script, homeDir: homeDir) {
+            return reqCwd
+        }
+        let needsCallerCwd = args.contains { tok in
+            guard !tok.isEmpty, !tok.hasPrefix("-"), !tok.hasPrefix("/"), !tok.hasPrefix("~") else {
+                return false
+            }
+            return tok.contains("/") || tok.hasPrefix(".")
+        }
+        return needsCallerCwd ? reqCwd : fallbackDir
     }
 }

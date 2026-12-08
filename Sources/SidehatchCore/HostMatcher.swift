@@ -1,6 +1,10 @@
 import Foundation
 
 public enum PathUtils {
+    private static let tccProtectedHomeFolders: Set<String> = [
+        "Documents", "Downloads", "Desktop", "Movies", "Music", "Pictures"
+    ]
+
     public static func realUserHome() -> String {
         if let pw = getpwuid(getuid()), let dir = pw.pointee.pw_dir {
             return String(cString: dir)
@@ -19,6 +23,33 @@ public enum PathUtils {
         return path
     }
 
+    /// Pure string path normalization (including macOS `/tmp`, `/var`, `/etc` -> `/private/...` symlinks)
+    /// without performing filesystem `getattrlist`/`realpath` syscalls that could trigger macOS TCC prompts
+    /// on untouched folders like `~/Downloads` or `~/Documents`.
+    public static func standardizedWithoutTouchingDisk(_ path: String, homeDir: String? = nil) -> String {
+        let expanded = expandTilde(path, homeDir: homeDir)
+        var std = (expanded as NSString).standardizingPath
+        for prefix in ["/tmp", "/var", "/etc"] {
+            if std == prefix {
+                std = "/private" + prefix
+                break
+            } else if std.hasPrefix(prefix + "/") {
+                std = "/private" + std
+                break
+            }
+        }
+        return std
+    }
+
+    public static func isInsideTCCProtectedHomeFolder(_ rawPath: String, homeDir: String? = nil) -> Bool {
+        let home = standardizedWithoutTouchingDisk(homeDir ?? realUserHome(), homeDir: homeDir)
+        let target = standardizedWithoutTouchingDisk(rawPath, homeDir: home)
+        guard target.hasPrefix(home + "/") else { return false }
+        let rel = String(target.dropFirst(home.count + 1))
+        guard let top = rel.split(separator: "/").first else { return false }
+        return tccProtectedHomeFolders.contains(String(top))
+    }
+
     public static func canonicalPath(_ path: String, homeDir: String? = nil) -> String {
         let expanded = expandTilde(path, homeDir: homeDir)
         return URL(fileURLWithPath: expanded).resolvingSymlinksInPath().standardized.path
@@ -26,6 +57,7 @@ public enum PathUtils {
 
     /// Ensures a workspace or download directory is under allowed roots and not inside
     /// hidden home dot-directories or macOS Library directories.
+    /// Avoids calling `resolvingSymlinksInPath()` on unmatched TCC-protected roots (`~/Downloads`, `~/Documents`).
     public static func isSafeWorkspacePath(
         _ rawPath: String,
         allowedRoots: [String],
@@ -43,12 +75,19 @@ public enum PathUtils {
             }
         }
 
-        let canonicalRoots = allowedRoots.map { canonicalPath($0, homeDir: home) }
-        let matched = canonicalRoots.contains { root in
+        let normalizedRoots = allowedRoots.map { root -> String in
+            let pureStd = standardizedWithoutTouchingDisk(root, homeDir: home)
+            if isInsideTCCProtectedHomeFolder(pureStd, homeDir: home) {
+                return pureStd
+            }
+            return canonicalPath(root, homeDir: home)
+        }
+
+        let matched = normalizedRoots.contains { root in
             resolved == root || resolved.hasPrefix(root + "/")
         }
         if !matched {
-            return (false, resolved, "path \(resolved) is outside allowed roots \(canonicalRoots)")
+            return (false, resolved, "path \(resolved) is outside allowed roots \(normalizedRoots)")
         }
         return (true, resolved, nil)
     }
@@ -56,7 +95,9 @@ public enum PathUtils {
     public static func isInsideDirectory(_ filePath: String, directory: String, homeDir: String? = nil) -> Bool {
         let home = homeDir ?? realUserHome()
         let fileCanonical = canonicalPath(filePath, homeDir: home)
-        let dirCanonical = canonicalPath(directory, homeDir: home)
+        let dirCanonical = isInsideTCCProtectedHomeFolder(directory, homeDir: home)
+            ? standardizedWithoutTouchingDisk(directory, homeDir: home)
+            : canonicalPath(directory, homeDir: home)
         return fileCanonical == dirCanonical || fileCanonical.hasPrefix(dirCanonical + "/")
     }
 }

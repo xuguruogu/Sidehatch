@@ -344,6 +344,18 @@ func testHostVaultEncryptionAndSeamlessMigration() throws {
     print("[PASS] testHostVaultEncryptionAndSeamlessMigration")
 }
 
+func testTCCSafeWorkspacePathNormalization() {
+    let fakeHome = "/Users/tester"
+    check(PathUtils.isInsideTCCProtectedHomeFolder("~/Documents/project", homeDir: fakeHome), "detect ~/Documents as TCC protected")
+    check(PathUtils.isInsideTCCProtectedHomeFolder("/Users/tester/Downloads/artifact.zip", homeDir: fakeHome), "detect ~/Downloads as TCC protected")
+    check(!PathUtils.isInsideTCCProtectedHomeFolder("/Users/tester/.agents/sidehatch", homeDir: fakeHome), "~/.agents is not TCC folder")
+    check(!PathUtils.isInsideTCCProtectedHomeFolder("/tmp/work", homeDir: fakeHome), "/tmp is not TCC folder")
+
+    let tmpCheck = PathUtils.isSafeWorkspacePath("/tmp", allowedRoots: ["/tmp", "~/Downloads", "~/Documents"])
+    check(tmpCheck.ok, "/tmp must match allowedRoots without stat-ing ~/Downloads or ~/Documents")
+    print("[PASS] testTCCSafeWorkspacePathNormalization")
+}
+
 do {
     testHostMatcherAndGitURLParsing()
     testGitFlagAllowlist()
@@ -352,7 +364,8 @@ do {
     try testDomainFenceProxyBlocksUnauthorizedHost()
     try testRuntimePreferencesAndAuditPersistAcrossRestart()
     try testHostVaultEncryptionAndSeamlessMigration()
-    print("ALL 7 SIDEHATCH TEST SUITES PASSED")
+    testTCCSafeWorkspacePathNormalization()
+    print("ALL 8 SIDEHATCH TEST SUITES PASSED")
 } catch {
     fputs("FAIL: uncaught error: \(error)\n", stderr)
     exit(1)

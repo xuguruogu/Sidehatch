@@ -28,6 +28,12 @@
   <true/>
   <key>NSHighResolutionCapable</key>
   <true/>
+  <key>NSDocumentsFolderUsageDescription</key>
+  <string>Sidehatch executes whitelisted Git operations for repositories inside your Documents folder.</string>
+  <key>NSDownloadsFolderUsageDescription</key>
+  <string>Sidehatch saves whitelisted artifact downloads when explicitly directed to your Downloads folder.</string>
+  <key>NSDesktopFolderUsageDescription</key>
+  <string>Sidehatch accesses repositories or policy files when explicitly selected on your Desktop.</string>
   <key>NSAppTransportSecurity</key>
   <dict>
     <key>NSAllowsArbitraryLoads</key>
