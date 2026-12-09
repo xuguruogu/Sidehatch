@@ -228,31 +228,29 @@ public final class DomainFenceProxy: @unchecked Sendable {
                 leftover.withUnsafeBytes { _ = Self.writeAll(fd: upstreamFD, bytes: $0) }
             }
             Self.pumpBidirectional(fdA: clientFD, fdB: upstreamFD)
-        } else if let url = URL(string: target), let host = url.host {
-            let port = UInt16(url.port ?? (url.scheme?.lowercased() == "https" ? 443 : 80))
-            guard HostMatcher.matches(host: host, patterns: allowedHosts) else {
-                onBlockedHost?(host)
+        } else if let parsed = Self.parsePlainHTTPProxyTarget(target) {
+            guard HostMatcher.matches(host: parsed.host, patterns: allowedHosts) else {
+                onBlockedHost?(parsed.host)
                 Self.writeString(fd: clientFD, "HTTP/1.1 403 Forbidden\r\nContent-Length: 31\r\nConnection: close\r\n\r\nSidehatch blocked target host.\n")
                 Darwin.close(clientFD)
                 return
             }
 
-            let upstreamFD = connectUpstream(host: host, port: port)
+            let upstreamFD = connectUpstream(host: parsed.host, port: parsed.port)
             guard upstreamFD >= 0 else {
                 Self.writeString(fd: clientFD, "HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n")
                 Darwin.close(clientFD)
                 return
             }
 
-            var pathAndQuery = url.path.isEmpty ? "/" : url.path
-            if let q = url.query, !q.isEmpty { pathAndQuery += "?" + q }
             let httpVer = parts.count >= 3 ? parts[2] : "HTTP/1.1"
-            var rebuilt = "\(method) \(pathAndQuery) \(httpVer)\r\n"
+            var rebuilt = "\(method) \(parsed.originForm) \(httpVer)\r\n"
             for line in lines.dropFirst() {
-                if line.lowercased().hasPrefix("proxy-connection:") { continue }
+                let lower = line.lowercased()
+                if lower.hasPrefix("proxy-connection:") || lower.hasPrefix("connection:") { continue }
                 rebuilt += line + "\r\n"
             }
-            rebuilt += "\r\n"
+            rebuilt += "Connection: close\r\n\r\n"
             Self.writeString(fd: upstreamFD, rebuilt)
             if !leftover.isEmpty {
                 leftover.withUnsafeBytes { _ = Self.writeAll(fd: upstreamFD, bytes: $0) }
@@ -262,6 +260,32 @@ public final class DomainFenceProxy: @unchecked Sendable {
             Self.writeString(fd: clientFD, "HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")
             Darwin.close(clientFD)
         }
+    }
+
+    /// Parses an RFC 9112 absolute-form HTTP proxy request-target while preserving trailing slashes
+    /// and percent-encoded path/query bytes verbatim (Foundation `URL.path` strips trailing slashes
+    /// and decodes `%2F`, breaking Django/DRF `APPEND_SLASH` endpoints and encoded project paths).
+    public static func parsePlainHTTPProxyTarget(_ target: String) -> (host: String, port: UInt16, originForm: String)? {
+        guard let comps = URLComponents(string: target),
+              let scheme = comps.scheme?.lowercased(),
+              (scheme == "http" || scheme == "https"),
+              let host = comps.host, !host.isEmpty else {
+            return nil
+        }
+        let defaultPort: UInt16 = (scheme == "https") ? 443 : 80
+        let port: UInt16
+        if let explicitPort = comps.port {
+            guard explicitPort > 0 && explicitPort <= 65535 else { return nil }
+            port = UInt16(explicitPort)
+        } else {
+            port = defaultPort
+        }
+        let rawPath = comps.percentEncodedPath
+        var originForm = rawPath.isEmpty ? "/" : rawPath
+        if let q = comps.percentEncodedQuery {
+            originForm += "?" + q
+        }
+        return (host: host, port: port, originForm: originForm)
     }
 
     private static func splitHostPort(_ raw: String, defaultPort: UInt16) -> (host: String, port: UInt16) {

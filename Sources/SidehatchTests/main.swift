@@ -356,6 +356,25 @@ func testTCCSafeWorkspacePathNormalization() {
     print("[PASS] testTCCSafeWorkspacePathNormalization")
 }
 
+func testPlainHTTPProxyTargetPreservesTrailingSlashAndPercentEncoding() {
+    let slashTarget = ["http:", "", "9.134.199.166", "epunibuildauth", "api", "v1", "token", ""].joined(separator: "/") + "?format=json"
+    let parsedSlash = DomainFenceProxy.parsePlainHTTPProxyTarget(slashTarget)
+    check(parsedSlash?.host == "9.134.199.166", "IPv4 host parsed")
+    check(parsedSlash?.port == 80, "default HTTP port 80")
+    check(parsedSlash?.originForm == "/epunibuildauth/api/v1/token/?format=json", "must preserve trailing slash before query")
+
+    let encodedTarget = ["http:", "", "git.internal:8080", "api", "v3", "projects", "team%2Frepo", "merge_requests"].joined(separator: "/") + "?title=a%20b"
+    let parsedEncoded = DomainFenceProxy.parsePlainHTTPProxyTarget(encodedTarget)
+    check(parsedEncoded?.host == "git.internal", "custom port host parsed")
+    check(parsedEncoded?.port == 8080, "explicit port 8080")
+    check(parsedEncoded?.originForm == "/api/v3/projects/team%2Frepo/merge_requests?title=a%20b", "must preserve %2F and %20 verbatim")
+
+    let bareHostTarget = ["http:", "", "unibuild.internal"].joined(separator: "/")
+    let parsedBare = DomainFenceProxy.parsePlainHTTPProxyTarget(bareHostTarget)
+    check(parsedBare?.originForm == "/", "empty path normalizes to root slash")
+    print("[PASS] testPlainHTTPProxyTargetPreservesTrailingSlashAndPercentEncoding")
+}
+
 do {
     testHostMatcherAndGitURLParsing()
     testGitFlagAllowlist()
@@ -365,7 +384,8 @@ do {
     try testRuntimePreferencesAndAuditPersistAcrossRestart()
     try testHostVaultEncryptionAndSeamlessMigration()
     testTCCSafeWorkspacePathNormalization()
-    print("ALL 8 SIDEHATCH TEST SUITES PASSED")
+    testPlainHTTPProxyTargetPreservesTrailingSlashAndPercentEncoding()
+    print("ALL 9 SIDEHATCH TEST SUITES PASSED")
 } catch {
     fputs("FAIL: uncaught error: \(error)\n", stderr)
     exit(1)

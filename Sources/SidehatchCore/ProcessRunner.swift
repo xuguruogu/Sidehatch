@@ -21,11 +21,22 @@ public enum ProcessRunner {
     ]
 
     public static func defaultSearchDirectories() -> [URL] {
+        let home = PathUtils.realUserHome()
         let envPath = ProcessInfo.processInfo.environment["PATH"] ?? ""
         var urls = envPath.split(separator: ":").map { URL(fileURLWithPath: String($0), isDirectory: true) }
-        for parts in [["opt", "homebrew", "bin"], ["usr", "local", "bin"], ["usr", "bin"], ["bin"], ["usr", "sbin"], ["sbin"]] {
-            var u = URL(fileURLWithPath: "/", isDirectory: true)
-            for p in parts { u.appendPathComponent(p, isDirectory: true) }
+        let standardPaths = [
+            "\(home)/.local/bin",
+            "/opt/homebrew/bin",
+            "/usr/local/bin",
+            "/Applications/Docker.app/Contents/Resources/bin",
+            "/Applications/OrbStack.app/Contents/MacOS/xbin",
+            "/usr/bin",
+            "/bin",
+            "/usr/sbin",
+            "/sbin"
+        ]
+        for rawPath in standardPaths {
+            let u = URL(fileURLWithPath: rawPath, isDirectory: true)
             if !urls.contains(where: { $0.path == u.path }) {
                 urls.append(u)
             }

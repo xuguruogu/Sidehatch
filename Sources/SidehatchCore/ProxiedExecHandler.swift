@@ -101,6 +101,17 @@ extension ExecutionEngine {
                         childEnv[key] = proxyEndpoint
                         childEnv[key.lowercased()] = proxyEndpoint
                     }
+                    let existingNoProxy = childEnv["NO_PROXY"] ?? childEnv["no_proxy"] ?? ""
+                    var entries = existingNoProxy
+                        .split(separator: ",")
+                        .map { $0.trimmingCharacters(in: .whitespaces) }
+                        .filter { !$0.isEmpty }
+                    for loopHost in ["localhost", "127.0.0.1", "::1"] where !entries.contains(loopHost) {
+                        entries.append(loopHost)
+                    }
+                    let mergedNoProxy = entries.joined(separator: ",")
+                    childEnv["NO_PROXY"] = mergedNoProxy
+                    childEnv["no_proxy"] = mergedNoProxy
                 }
             } catch {
                 return AirlockResponse(ok: false, exitCode: 1, stderr: "Sidehatch failed to start domain fence proxy: \(error)\n")
