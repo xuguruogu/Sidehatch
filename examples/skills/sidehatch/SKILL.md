@@ -20,8 +20,8 @@ Sidehatch is a macOS menu-bar capability broker (`~/Applications/Sidehatch.app`)
 1. **Run in Offline Sandbox Mode**: Sidehatch communicates exclusively over local files and POSIX FIFOs inside `$HOME/.agents/sidehatch/`. Run all Sidehatch commands and shimmed commands in standard local/offline mode without requesting full sandbox network elevation.
 2. **Inspect Active Capabilities First**: Read `$HOME/.agents/sidehatch/manifest.json` (or run `$HOME/.agents/sidehatch/bin/sidehatch status`) to check active profiles, shims path, and whether the Write Access Valve is currently unlocked or read-only.
 3. **Prefer Transparent PATH Shims for Existing Commands**: Source `$HOME/.agents/sidehatch/env.sh` at the start of shell commands (`source "$HOME/.agents/sidehatch/env.sh"`). Once sourced:
-   - `git fetch`, `git pull`, `git push`, and `git submodule update` automatically route through Sidehatch (sharing a single `flock`-serialized bare relay per `--git-common-dir` across worktrees) while `git status`, `git diff`, `git commit`, and `git rebase` run locally at native speed.
-   - `python3 <registered-skill-script.py> ...` automatically routes through Sidehatch's domain-fenced host runner with adaptive timeouts while ordinary local Python scripts run locally.
+   - `git fetch`, `git pull`, `git push`, and `git submodule update` automatically route through Sidehatch (sharing a single `flock`-serialized bare relay per `--git-common-dir` across worktrees with `--thin` target-only ref sync for multi-GiB monorepos) while `git status`, `git diff`, `git commit`, and `git rebase` run locally at native speed.
+   - `python3 <registered-skill-script.py> ...` automatically routes through Sidehatch's domain-fenced host runner with zero-socket live `stdout`/`stderr` streaming and adaptive timeouts (`3600s` for monorepo Docker/PatchBuild runners, configurable up to `7200s`) while ordinary local Python scripts run locally.
 4. **Autonomous Self-Update After Editing Sidehatch Code**: When modifying Sidehatch itself inside an offline sandbox (where macOS Seatbelt blocks `/usr/bin/open`), run `sidehatch self-update --repo /path/to/Sidehatch`. It runs `make test`, runs `make install`, verifies bundle ownership/permissions and code signature, waits for in-flight airlock requests to drain, hot-reloads the running `Sidehatch.app` daemon across the FIFO airlock, and verifies `newPID != oldPID`.
 5. **Propose New Capabilities Instead of Guessing**: If a required domain, REST service, or skill directory is not listed in `manifest.json`, write a `PolicyProposal` JSON file (providing all non-optional `CapabilityProfile` fields) to `/tmp/sidehatch-proposal.json` and run `$HOME/.agents/sidehatch/bin/sidehatch policy propose --reason "<concise reason>" --file /tmp/sidehatch-proposal.json`.
 
@@ -38,8 +38,8 @@ sidehatch status
 sidehatch http <profile-id> GET projects
 sidehatch http <profile-id> GET "https://api.github.com/repos/org/repo/releases" --output /tmp/releases.json
 
-# 4. Run a script or binary under a specific proxied-exec profile
-sidehatch exec --timeout 1800 --profile <profile-id> python3 "$HOME/.agents/skills/demo/client.py" --arg value
+# 4. Run a script or binary under a specific proxied-exec profile (live streaming, up to 7200s)
+sidehatch exec --timeout 3600 --profile <profile-id> python3 "$HOME/.agents/skills/demo/client.py" --arg value
 
 # 5. Propose a new capability profile and wait for native UI approval
 sidehatch policy propose --reason "Enable read-only access to docs API" --file /tmp/sidehatch-proposal.json

@@ -1,7 +1,7 @@
 import Foundation
 
 extension ExecutionEngine {
-    func handleProxiedExec(_ req: ExecRequestPayload, cwd: String?, timeout: Double) -> AirlockResponse {
+    func handleProxiedExec(_ req: ExecRequestPayload, cwd: String?, timeout: Double, liveStream: ProcessRunner.LiveStreamConfig? = nil, watchClientPID: pid_t? = nil) -> AirlockResponse {
         let started = Date()
         let home = PathUtils.realUserHome()
         let snapshot = currentPolicySnapshot()
@@ -132,7 +132,9 @@ extension ExecutionEngine {
             args: req.args,
             cwd: safeExecCwd,
             env: childEnv,
-            timeout: timeout
+            timeout: timeout,
+            liveStream: liveStream,
+            watchClientPID: watchClientPID
         )
         let elapsed = Int(Date().timeIntervalSince(started) * 1000)
         let isTimeout = res.exitCode == 124

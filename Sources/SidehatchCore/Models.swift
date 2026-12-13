@@ -366,6 +366,7 @@ public struct AirlockRequest: Codable, Equatable, Sendable {
     public var kind: AirlockRequestKind
     public var cwd: String?
     public var timeoutSeconds: Double
+    public var streamOutput: Bool
     public var gitArgs: [String]?
     public var http: HTTPRequestPayload?
     public var exec: ExecRequestPayload?
@@ -376,6 +377,7 @@ public struct AirlockRequest: Codable, Equatable, Sendable {
         kind: AirlockRequestKind,
         cwd: String? = nil,
         timeoutSeconds: Double = 120,
+        streamOutput: Bool = false,
         gitArgs: [String]? = nil,
         http: HTTPRequestPayload? = nil,
         exec: ExecRequestPayload? = nil,
@@ -385,11 +387,29 @@ public struct AirlockRequest: Codable, Equatable, Sendable {
         self.kind = kind
         self.cwd = cwd
         self.timeoutSeconds = timeoutSeconds
+        self.streamOutput = streamOutput
         self.gitArgs = gitArgs
         self.http = http
         self.exec = exec
         self.proposal = proposal
         self.reload = reload
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case kind, cwd, timeoutSeconds, streamOutput, gitArgs, http, exec, proposal, reload
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.kind = try c.decode(AirlockRequestKind.self, forKey: .kind)
+        self.cwd = try c.decodeIfPresent(String.self, forKey: .cwd)
+        self.timeoutSeconds = try c.decodeIfPresent(Double.self, forKey: .timeoutSeconds) ?? 120
+        self.streamOutput = try c.decodeIfPresent(Bool.self, forKey: .streamOutput) ?? false
+        self.gitArgs = try c.decodeIfPresent([String].self, forKey: .gitArgs)
+        self.http = try c.decodeIfPresent(HTTPRequestPayload.self, forKey: .http)
+        self.exec = try c.decodeIfPresent(ExecRequestPayload.self, forKey: .exec)
+        self.proposal = try c.decodeIfPresent(PolicyProposal.self, forKey: .proposal)
+        self.reload = try c.decodeIfPresent(ReloadRequestPayload.self, forKey: .reload)
     }
 }
 
@@ -398,12 +418,27 @@ public struct AirlockResponse: Codable, Equatable, Sendable {
     public var exitCode: Int32
     public var stdout: String
     public var stderr: String
+    public var streamedLive: Bool
 
-    public init(ok: Bool, exitCode: Int32, stdout: String = "", stderr: String = "") {
+    public init(ok: Bool, exitCode: Int32, stdout: String = "", stderr: String = "", streamedLive: Bool = false) {
         self.ok = ok
         self.exitCode = exitCode
         self.stdout = stdout
         self.stderr = stderr
+        self.streamedLive = streamedLive
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case ok, exitCode, stdout, stderr, streamedLive
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.ok = try c.decode(Bool.self, forKey: .ok)
+        self.exitCode = try c.decode(Int32.self, forKey: .exitCode)
+        self.stdout = try c.decodeIfPresent(String.self, forKey: .stdout) ?? ""
+        self.stderr = try c.decodeIfPresent(String.self, forKey: .stderr) ?? ""
+        self.streamedLive = try c.decodeIfPresent(Bool.self, forKey: .streamedLive) ?? false
     }
 }
 

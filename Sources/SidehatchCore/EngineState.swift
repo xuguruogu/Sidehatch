@@ -302,7 +302,17 @@ public final class ExecutionEngine: @unchecked Sendable {
         onStateChanged?()
     }
 
-    public func handle(_ request: AirlockRequest) -> AirlockResponse {
+    private func makeLiveStreamConfig(for request: AirlockRequest, reqID: String?) -> ProcessRunner.LiveStreamConfig? {
+        guard request.streamOutput, let id = reqID, !id.isEmpty else { return nil }
+        try? FileManager.default.createDirectory(at: layout.streamsDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        return ProcessRunner.LiveStreamConfig(
+            stdoutPath: layout.streamsDir.appendingPathComponent("\(id).out").path,
+            stderrPath: layout.streamsDir.appendingPathComponent("\(id).err").path,
+            nudgeFIFOPath: layout.runDir.appendingPathComponent("resp_\(id).fifo").path
+        )
+    }
+
+    public func handle(_ request: AirlockRequest, reqID: String? = nil) -> AirlockResponse {
         switch request.kind {
         case .ping:
             let payload: [String: Any] = [
@@ -356,9 +366,17 @@ public final class ExecutionEngine: @unchecked Sendable {
         beginActivity()
         defer { endActivity() }
 
+        let liveStream = makeLiveStreamConfig(for: request, reqID: reqID)
+        let clientPID: pid_t? = {
+            guard let id = reqID else { return nil }
+            let parts = id.split(separator: "_")
+            guard parts.count >= 3, let raw = Int32(parts[1]), raw > 1 else { return nil }
+            return raw
+        }()
+
         switch request.kind {
         case .git:
-            return handleGit(args: request.gitArgs ?? [], cwd: request.cwd, timeout: request.timeoutSeconds)
+            return handleGit(args: request.gitArgs ?? [], cwd: request.cwd, timeout: request.timeoutSeconds, liveStream: liveStream)
         case .http:
             guard let httpReq = request.http else {
                 return AirlockResponse(ok: false, exitCode: 2, stderr: "Sidehatch: missing http payload.\n")
@@ -368,7 +386,7 @@ public final class ExecutionEngine: @unchecked Sendable {
             guard let execReq = request.exec else {
                 return AirlockResponse(ok: false, exitCode: 2, stderr: "Sidehatch: missing exec payload.\n")
             }
-            return handleProxiedExec(execReq, cwd: request.cwd, timeout: request.timeoutSeconds)
+            return handleProxiedExec(execReq, cwd: request.cwd, timeout: request.timeoutSeconds, liveStream: liveStream, watchClientPID: clientPID)
         default:
             return AirlockResponse(ok: false, exitCode: 2, stderr: "Sidehatch: unsupported request.\n")
         }

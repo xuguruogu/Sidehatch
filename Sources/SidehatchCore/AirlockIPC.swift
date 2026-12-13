@@ -8,6 +8,7 @@ public struct AirlockLayout: Sendable {
     public let requestsDir: URL
     public let inflightDir: URL
     public let responsesDir: URL
+    public let streamsDir: URL
     public let shimsDir: URL
     public let binDir: URL
     public let notifyFIFO: URL
@@ -31,6 +32,7 @@ public struct AirlockLayout: Sendable {
         self.requestsDir = airlockDir.appendingPathComponent("requests", isDirectory: true)
         self.inflightDir = airlockDir.appendingPathComponent("inflight", isDirectory: true)
         self.responsesDir = airlockDir.appendingPathComponent("responses", isDirectory: true)
+        self.streamsDir = airlockDir.appendingPathComponent("streams", isDirectory: true)
         self.shimsDir = root.appendingPathComponent("shims", isDirectory: true)
         self.binDir = root.appendingPathComponent("bin", isDirectory: true)
         self.notifyFIFO = runDir.appendingPathComponent("notify.fifo")
@@ -45,7 +47,7 @@ public struct AirlockLayout: Sendable {
         for dir in [baseDir, shimsDir, binDir] {
             try fm.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o755])
         }
-        for privateDir in [airlockDir, runDir, requestsDir, inflightDir, responsesDir] {
+        for privateDir in [airlockDir, runDir, requestsDir, inflightDir, responsesDir, streamsDir] {
             try fm.createDirectory(at: privateDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
             try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: privateDir.path)
         }
@@ -69,7 +71,7 @@ public struct AirlockLayout: Sendable {
 
 public final class AirlockServer: @unchecked Sendable {
     public let layout: AirlockLayout
-    private let handler: @Sendable (AirlockRequest) -> AirlockResponse
+    private let handlerWithID: @Sendable (AirlockRequest, String) -> AirlockResponse
     private let controlQueue = DispatchQueue(label: "dev.sidehatch.airlock.control")
     private let workerQueue = DispatchQueue(label: "dev.sidehatch.airlock.workers", qos: .userInitiated, attributes: .concurrent)
     private var fifoFD: Int32 = -1
@@ -78,9 +80,13 @@ public final class AirlockServer: @unchecked Sendable {
     private var sweepTickCount: Int = 0
     private var running = false
 
-    public init(layout: AirlockLayout = AirlockLayout(), handler: @escaping @Sendable (AirlockRequest) -> AirlockResponse) {
+    public convenience init(layout: AirlockLayout = AirlockLayout(), handler: @escaping @Sendable (AirlockRequest) -> AirlockResponse) {
+        self.init(layout: layout, handlerWithRequestID: { req, _ in handler(req) })
+    }
+
+    public init(layout: AirlockLayout = AirlockLayout(), handlerWithRequestID: @escaping @Sendable (AirlockRequest, String) -> AirlockResponse) {
         self.layout = layout
-        self.handler = handler
+        self.handlerWithID = handlerWithRequestID
     }
 
     deinit {
@@ -156,13 +162,13 @@ public final class AirlockServer: @unchecked Sendable {
         }
     }
 
-    /// Reaps orphaned `responses/<reqID>.json` and `run/resp_<reqID>.fifo` left behind when a client CLI
-    /// was terminated externally (e.g. `SIGKILL` by an agent sandbox runner) or timed out before completion.
+    /// Reaps orphaned `responses/<reqID>.json`, `streams/<reqID>.*`, and `run/resp_<reqID>.fifo` left behind
+    /// when a client CLI was terminated externally (e.g. `SIGKILL`) or timed out before completion.
     public func reapStaleIPCArtifacts(
         now: Date = Date(),
         deadClientGraceSeconds: TimeInterval = 20.0,
         maxResponseAgeSeconds: TimeInterval = 600.0,
-        maxFIFOAgeSeconds: TimeInterval = 2100.0
+        maxFIFOAgeSeconds: TimeInterval = 7500.0
     ) {
         let fm = FileManager.default
 
@@ -188,6 +194,22 @@ public final class AirlockServer: @unchecked Sendable {
                     : url.deletingPathExtension().lastPathComponent
                 let clientDead = extractClientPID(from: baseID).map(isProcessDead) ?? false
 
+                if age >= maxResponseAgeSeconds || (clientDead && age >= deadClientGraceSeconds) {
+                    try? fm.removeItem(at: url)
+                }
+            }
+        }
+
+        if let streamEntries = try? fm.contentsOfDirectory(at: layout.streamsDir, includingPropertiesForKeys: [.contentModificationDateKey]) {
+            for url in streamEntries {
+                let reqID = url.deletingPathExtension().lastPathComponent
+                if fm.fileExists(atPath: layout.inflightDir.appendingPathComponent("\(reqID).json").path) {
+                    continue
+                }
+                let attrs = try? fm.attributesOfItem(atPath: url.path)
+                let mtime = (attrs?[.modificationDate] as? Date) ?? Date.distantPast
+                let age = now.timeIntervalSince(mtime)
+                let clientDead = extractClientPID(from: reqID).map(isProcessDead) ?? false
                 if age >= maxResponseAgeSeconds || (clientDead && age >= deadClientGraceSeconds) {
                     try? fm.removeItem(at: url)
                 }
@@ -255,7 +277,7 @@ public final class AirlockServer: @unchecked Sendable {
             return
         }
 
-        let response = handler(request)
+        let response = handlerWithID(request, reqID)
         writeResponse(reqID: reqID, response: response)
     }
 
@@ -279,10 +301,36 @@ public final class AirlockServer: @unchecked Sendable {
 public enum AirlockClient {
     public static let exitDaemonUnavailable: Int32 = 77
 
+    private static func readNewStreamChunk(at path: String, offset: inout UInt64, sawFile: inout Bool) -> Data {
+        let fd = Darwin.open(path, O_RDONLY | O_CLOEXEC)
+        guard fd >= 0 else { return Data() }
+        defer { Darwin.close(fd) }
+        sawFile = true
+
+        if Darwin.lseek(fd, off_t(offset), SEEK_SET) < 0 {
+            return Data()
+        }
+        var out = Data()
+        var buf = [UInt8](repeating: 0, count: 32768)
+        while true {
+            let n = Darwin.read(fd, &buf, buf.count)
+            if n > 0 {
+                out.append(buf, count: n)
+                offset += UInt64(n)
+            } else if n < 0 && errno == EINTR {
+                continue
+            } else {
+                break
+            }
+        }
+        return out
+    }
+
     public static func send(
         _ request: AirlockRequest,
         layout: AirlockLayout = AirlockLayout(),
-        claimTimeoutSeconds: Double = 3.0
+        claimTimeoutSeconds: Double = 3.0,
+        onLiveOutput: ((_ stdoutChunk: Data, _ stderrChunk: Data) -> Void)? = nil
     ) -> AirlockResponse {
         let fm = FileManager.default
         guard fm.fileExists(atPath: layout.requestsDir.path),
@@ -304,6 +352,8 @@ public enum AirlockClient {
         let reqFile = layout.requestsDir.appendingPathComponent("\(reqID).json")
         let inflightFile = layout.inflightDir.appendingPathComponent("\(reqID).json")
         let respFile = layout.responsesDir.appendingPathComponent("\(reqID).json")
+        let streamOutFile = layout.streamsDir.appendingPathComponent("\(reqID).out")
+        let streamErrFile = layout.streamsDir.appendingPathComponent("\(reqID).err")
 
         var fifoFD: Int32 = -1
         if mkfifo(respFIFO.path, 0o600) == 0 {
@@ -314,10 +364,17 @@ public enum AirlockClient {
             if fifoFD >= 0 { Darwin.close(fifoFD) }
             unlink(respFIFO.path)
             unlink(reqTmp.path)
+            unlink(streamOutFile.path)
+            unlink(streamErrFile.path)
+        }
+
+        var outgoing = request
+        if onLiveOutput != nil {
+            outgoing.streamOutput = true
         }
 
         do {
-            let encoded = try JSONEncoder().encode(request)
+            let encoded = try JSONEncoder().encode(outgoing)
             try encoded.write(to: reqTmp)
             guard Darwin.rename(reqTmp.path, reqFile.path) == 0 else {
                 return AirlockResponse(ok: false, exitCode: 1, stderr: "Sidehatch failed to enqueue request.\n")
@@ -330,14 +387,32 @@ public enum AirlockClient {
 
         let start = Date()
         let claimDeadline = start.addingTimeInterval(claimTimeoutSeconds)
-        let totalDeadline = start.addingTimeInterval(max(5.0, request.timeoutSeconds) + 15.0)
+        let totalDeadline = start.addingTimeInterval(max(5.0, outgoing.timeoutSeconds) + 15.0)
         var claimed = false
+        var outOffset: UInt64 = 0
+        var errOffset: UInt64 = 0
+        var sawLiveStreamFile = false
+
+        func drainStreamsIfNeeded() {
+            guard let callback = onLiveOutput else { return }
+            let outChunk = readNewStreamChunk(at: streamOutFile.path, offset: &outOffset, sawFile: &sawLiveStreamFile)
+            let errChunk = readNewStreamChunk(at: streamErrFile.path, offset: &errOffset, sawFile: &sawLiveStreamFile)
+            if !outChunk.isEmpty || !errChunk.isEmpty {
+                callback(outChunk, errChunk)
+            }
+        }
 
         while true {
+            drainStreamsIfNeeded()
+
             if fm.fileExists(atPath: respFile.path),
                let data = try? Data(contentsOf: respFile),
-               let response = try? JSONDecoder().decode(AirlockResponse.self, from: data) {
+               var response = try? JSONDecoder().decode(AirlockResponse.self, from: data) {
+                drainStreamsIfNeeded()
                 try? fm.removeItem(at: respFile)
+                if sawLiveStreamFile {
+                    response.streamedLive = true
+                }
                 return response
             }
 
@@ -356,14 +431,16 @@ public enum AirlockClient {
             }
 
             if now >= totalDeadline {
+                drainStreamsIfNeeded()
                 return AirlockResponse(
                     ok: false,
                     exitCode: 124,
-                    stderr: "Sidehatch client timed out after \(Int(request.timeoutSeconds))s waiting for response.\n"
+                    stderr: "Sidehatch client timed out after \(Int(outgoing.timeoutSeconds))s waiting for response.\n",
+                    streamedLive: sawLiveStreamFile
                 )
             }
 
-            let waitMs: Int32 = claimed ? 400 : 120
+            let waitMs: Int32 = claimed ? 250 : 120
             if fifoFD >= 0 {
                 var pfd = pollfd(fd: fifoFD, events: Int16(POLLIN), revents: 0)
                 let ready = Darwin.poll(&pfd, 1, waitMs)
@@ -402,7 +479,6 @@ public enum ShimManager {
         let fm = FileManager.default
         let home = PathUtils.realUserHome()
 
-        // Copy or update CLI binary if provided
         let installedCLI = layout.binDir.appendingPathComponent("sidehatch")
         if let src = cliBinarySourcePath, fm.isExecutableFile(atPath: src) {
             let srcCanonical = PathUtils.canonicalPath(src, homeDir: home)
@@ -420,7 +496,6 @@ public enum ShimManager {
             }
         }
 
-        // Write env.sh
         let envContent = """
         # Generated by Sidehatch.app - prepends transparent sandbox shims and sidehatch CLI
         export PATH="\(layout.shimsDir.path):\(layout.binDir.path):$PATH"
@@ -428,7 +503,6 @@ public enum ShimManager {
         try envContent.write(to: layout.envScriptURL, atomically: true, encoding: .utf8)
         try? fm.setAttributes([.posixPermissions: 0o644], ofItemAtPath: layout.envScriptURL.path)
 
-        // Rebuild shims symlinks cleanly
         var desiredShims: Set<String> = []
         if policy.profiles.contains(where: { $0.enabled && $0.kind == .git }) {
             desiredShims.insert("git")
@@ -460,7 +534,6 @@ public enum ShimManager {
             }
         }
 
-        // Export desensitized public manifest
         let summaries = policy.profiles.map { PublicProfileSummary(from: $0, homeDir: home) }
         let manifest = PublicManifest(
             daemonPID: ProcessInfo.processInfo.processIdentifier,

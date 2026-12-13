@@ -2,8 +2,21 @@ import Darwin
 import Foundation
 
 public enum ProcessRunner {
+    public static let maxAllowedTimeoutSeconds: Double = 7200.0
     private static let maxOutputCharacters = 4 * 1024 * 1024
     private static let maxOutputBytes = 12 * 1024 * 1024
+
+    public struct LiveStreamConfig: Sendable {
+        public let stdoutPath: String
+        public let stderrPath: String
+        public let nudgeFIFOPath: String?
+
+        public init(stdoutPath: String, stderrPath: String, nudgeFIFOPath: String? = nil) {
+            self.stdoutPath = stdoutPath
+            self.stderrPath = stderrPath
+            self.nudgeFIFOPath = nudgeFIFOPath
+        }
+    }
 
     private static let allowedGitBoolFlags: Set<String> = [
         "-q", "--quiet", "-v", "--verbose", "-p", "--prune", "--prune-tags",
@@ -23,8 +36,33 @@ public enum ProcessRunner {
 
     public static func defaultSearchDirectories() -> [URL] {
         let home = PathUtils.realUserHome()
+        let sidehatchRoot: String = {
+            if let envDir = ProcessInfo.processInfo.environment["SIDEHATCH_HOME"], !envDir.isEmpty {
+                return PathUtils.standardizedWithoutTouchingDisk(envDir)
+            }
+            return PathUtils.standardizedWithoutTouchingDisk("\(home)/.agents/sidehatch")
+        }()
+        let excludedShims = "\(sidehatchRoot)/shims"
+        let excludedBin = "\(sidehatchRoot)/bin"
+
+        func isExcludedShimPath(_ raw: String) -> Bool {
+            let norm = PathUtils.standardizedWithoutTouchingDisk(raw)
+            return norm == excludedShims
+                || norm == excludedBin
+                || norm.hasSuffix("/.agents/sidehatch/shims")
+                || norm.hasSuffix("/.agents/sidehatch/bin")
+        }
+
         let envPath = ProcessInfo.processInfo.environment["PATH"] ?? ""
-        var urls = envPath.split(separator: ":").map { URL(fileURLWithPath: String($0), isDirectory: true) }
+        var urls: [URL] = []
+        for seg in envPath.split(separator: ":") {
+            let s = String(seg)
+            guard !s.isEmpty, !isExcludedShimPath(s) else { continue }
+            let u = URL(fileURLWithPath: s, isDirectory: true)
+            if !urls.contains(where: { $0.path == u.path }) {
+                urls.append(u)
+            }
+        }
         let standardPaths = [
             "\(home)/.local/bin",
             "/opt/homebrew/bin",
@@ -36,7 +74,7 @@ public enum ProcessRunner {
             "/usr/sbin",
             "/sbin"
         ]
-        for rawPath in standardPaths {
+        for rawPath in standardPaths where !isExcludedShimPath(rawPath) {
             let u = URL(fileURLWithPath: rawPath, isDirectory: true)
             if !urls.contains(where: { $0.path == u.path }) {
                 urls.append(u)
@@ -232,12 +270,60 @@ public enum ProcessRunner {
     private final class PipeAccumulator: @unchecked Sendable {
         private let lock = NSLock()
         private var fd: Int32
+        private var liveFD: Int32
+        private let nudgeFIFOPath: String?
         private var head = Data()
         private var tail = Data()
         private var totalBytes = 0
 
-        init(fd: Int32) {
+        init(fd: Int32, livePath: String? = nil, nudgeFIFOPath: String? = nil) {
             self.fd = fd
+            self.nudgeFIFOPath = nudgeFIFOPath
+            if let lp = livePath {
+                self.liveFD = Darwin.open(lp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0o600)
+            } else {
+                self.liveFD = -1
+            }
+        }
+
+        private static func writeAll(_ fd: Int32, _ ptr: UnsafeRawPointer, count: Int) {
+            var offset = 0
+            while offset < count {
+                let w = Darwin.write(fd, ptr.advanced(by: offset), count - offset)
+                if w > 0 {
+                    offset += w
+                } else if w < 0 && errno == EINTR {
+                    continue
+                } else {
+                    break
+                }
+            }
+        }
+
+        private func nudgeClientIfNeeded() {
+            guard let fifo = nudgeFIFOPath else { return }
+            let nfd = Darwin.open(fifo, O_WRONLY | O_NONBLOCK | O_CLOEXEC)
+            if nfd >= 0 {
+                var b: UInt8 = 0x32
+                _ = Darwin.write(nfd, &b, 1)
+                Darwin.close(nfd)
+            }
+        }
+
+        func appendSyntheticFooter(_ text: String) {
+            let bytes = Array(text.utf8)
+            guard !bytes.isEmpty else { return }
+            lock.lock()
+            let lfd = liveFD
+            lock.unlock()
+            if lfd >= 0 {
+                bytes.withUnsafeBytes { raw in
+                    if let base = raw.baseAddress {
+                        Self.writeAll(lfd, base, count: raw.count)
+                    }
+                }
+                nudgeClientIfNeeded()
+            }
         }
 
         func drainUntilEOF() {
@@ -257,7 +343,9 @@ public enum ProcessRunner {
                 }
                 if n == 0 { break }
 
+                var currentLiveFD: Int32 = -1
                 lock.lock()
+                currentLiveFD = liveFD
                 totalBytes += n
                 if head.count < halfCap {
                     let takeHead = min(n, halfCap - head.count)
@@ -276,6 +364,15 @@ public enum ProcessRunner {
                     }
                 }
                 lock.unlock()
+
+                if currentLiveFD >= 0 {
+                    buf.withUnsafeBytes { raw in
+                        if let base = raw.baseAddress {
+                            Self.writeAll(currentLiveFD, base, count: n)
+                        }
+                    }
+                    nudgeClientIfNeeded()
+                }
             }
             closeFD()
         }
@@ -287,6 +384,16 @@ public enum ProcessRunner {
             lock.unlock()
             if old >= 0 {
                 Darwin.close(old)
+            }
+        }
+
+        func closeLiveFD() {
+            lock.lock()
+            let oldLive = liveFD
+            liveFD = -1
+            lock.unlock()
+            if oldLive >= 0 {
+                Darwin.close(oldLive)
             }
         }
 
@@ -308,14 +415,16 @@ public enum ProcessRunner {
     }
 
     /// Spawns `executable` inside a dedicated POSIX process group (`PGID == childPID`).
-    /// On timeout, signals the entire process group (`SIGTERM` -> 2s grace -> `SIGKILL`) and bounds
-    /// pipe drain so grand-children holding inherited stdout/stderr descriptors can never wedge a worker thread.
+    /// Supports real-time zero-socket output streaming (`liveStream`), up to `7200s` (2h) monorepo timeouts,
+    /// full process-group `SIGTERM` cleanup grace window -> `SIGKILL` sweep, and bounded pipe drain.
     public static func runSubprocess(
         executable: String,
         args: [String],
         cwd: String?,
         env: [String: String],
-        timeout: Double
+        timeout: Double,
+        liveStream: LiveStreamConfig? = nil,
+        watchClientPID: pid_t? = nil
     ) -> AirlockResponse {
         var outPipe: [Int32] = [-1, -1]
         var errPipe: [Int32] = [-1, -1]
@@ -396,8 +505,12 @@ public enum ProcessRunner {
             )
         }
 
-        let outAcc = PipeAccumulator(fd: outPipe[0])
-        let errAcc = PipeAccumulator(fd: errPipe[0])
+        let outAcc = PipeAccumulator(fd: outPipe[0], livePath: liveStream?.stdoutPath, nudgeFIFOPath: liveStream?.nudgeFIFOPath)
+        let errAcc = PipeAccumulator(fd: errPipe[0], livePath: liveStream?.stderrPath, nudgeFIFOPath: liveStream?.nudgeFIFOPath)
+        defer {
+            outAcc.closeLiveFD()
+            errAcc.closeLiveFD()
+        }
         let ioGroup = DispatchGroup()
 
         ioGroup.enter()
@@ -419,7 +532,6 @@ public enum ProcessRunner {
         }
         procSource.resume()
 
-        // Guard against race where child exited before kqueue registration completed
         var status: Int32 = 0
         var reaped = false
         if Darwin.waitpid(childPID, &status, WNOHANG) == childPID {
@@ -427,16 +539,34 @@ public enum ProcessRunner {
             doneSem.signal()
         }
 
-        let clampedTimeout = max(1.0, min(1800.0, timeout))
+        let clampedTimeout = max(1.0, min(maxAllowedTimeoutSeconds, timeout))
+        let deadline = Date().addingTimeInterval(clampedTimeout)
+        let selfPID = Darwin.getpid()
         var timedOut = false
+        var clientDisconnected = false
 
-        if !reaped && doneSem.wait(timeout: .now() + clampedTimeout) == .timedOut {
-            timedOut = true
+        if !reaped {
+            while true {
+                let remaining = deadline.timeIntervalSinceNow
+                if remaining <= 0 {
+                    timedOut = true
+                    break
+                }
+                let slice = min(0.5, remaining)
+                if doneSem.wait(timeout: .now() + slice) == .success {
+                    break
+                }
+                if let cpid = watchClientPID, cpid > 1, cpid != selfPID {
+                    if Darwin.kill(cpid, 0) != 0 && errno == ESRCH {
+                        clientDisconnected = true
+                        break
+                    }
+                }
+            }
+        }
+
+        if !reaped && (timedOut || clientDisconnected) {
             let graceDeadline = Date().addingTimeInterval(2.5)
-            // Signal the entire process group once with SIGTERM so cleanup traps (e.g. ci_docker container reaper)
-            // complete cleanly. Because macOS wrapper stubs like `/usr/bin/python3` spawn the real interpreter as a
-            // child in the same PGID and exit immediately on SIGTERM, reap `childPID` and wait for the entire PGID
-            // (`kill(-childPID, 0) -> ESRCH`) to drain before escalating to SIGKILL.
             if Darwin.kill(-childPID, SIGTERM) != 0 {
                 _ = Darwin.kill(childPID, SIGTERM)
             }
@@ -461,12 +591,10 @@ public enum ProcessRunner {
         if !reaped {
             while Darwin.waitpid(childPID, &status, 0) < 0 && errno == EINTR {}
         }
-        if timedOut {
-            // Reap any remaining detached grandchildren inside the dedicated process group
+        if timedOut || clientDisconnected {
             _ = Darwin.kill(-childPID, SIGKILL)
         }
 
-        // Bound pipe drain so an unkilled background daemon inheriting stdout/stderr can never wedge Sidehatch
         if ioGroup.wait(timeout: .now() + .milliseconds(1200)) == .timedOut {
             outAcc.closeFD()
             errAcc.closeFD()
@@ -476,12 +604,22 @@ public enum ProcessRunner {
         let outStr = outAcc.renderedString()
         var errStr = errAcc.renderedString()
         if timedOut {
-            errStr += "\nSidehatch: command timed out after \(Int(timeout))s.\n"
+            let footer = "\nSidehatch: command timed out after \(Int(clampedTimeout))s.\n"
+            errStr += footer
+            errAcc.appendSyntheticFooter(footer)
+        } else if clientDisconnected {
+            let footer = "\nSidehatch: client disconnected; terminated subprocess group.\n"
+            errStr += footer
+            errAcc.appendSyntheticFooter(footer)
         }
+        outAcc.closeLiveFD()
+        errAcc.closeLiveFD()
 
         let exitCode: Int32
         if timedOut {
             exitCode = 124
+        } else if clientDisconnected {
+            exitCode = 130
         } else if (status & 0x7f) == 0 {
             exitCode = (status >> 8) & 0xff
         } else {

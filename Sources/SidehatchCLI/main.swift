@@ -2,35 +2,65 @@ import Darwin
 import Foundation
 import SidehatchCore
 
+private func sendWithLiveTerminalStreaming(_ req: AirlockRequest, layout: AirlockLayout) -> AirlockResponse {
+    var streamedReq = req
+    streamedReq.streamOutput = true
+    return AirlockClient.send(streamedReq, layout: layout) { outChunk, errChunk in
+        if !outChunk.isEmpty {
+            outChunk.withUnsafeBytes { raw in
+                if let base = raw.baseAddress {
+                    var off = 0
+                    while off < raw.count {
+                        let w = Darwin.write(STDOUT_FILENO, base.advanced(by: off), raw.count - off)
+                        if w > 0 { off += w } else if w < 0 && errno == EINTR { continue } else { break }
+                    }
+                }
+            }
+        }
+        if !errChunk.isEmpty {
+            errChunk.withUnsafeBytes { raw in
+                if let base = raw.baseAddress {
+                    var off = 0
+                    while off < raw.count {
+                        let w = Darwin.write(STDERR_FILENO, base.advanced(by: off), raw.count - off)
+                        if w > 0 { off += w } else if w < 0 && errno == EINTR { continue } else { break }
+                    }
+                }
+            }
+        }
+    }
+}
+
 private enum ShimDispatcher {
     static let remoteGitSubcommands: Set<String> = ["fetch", "pull", "push", "ls-remote", "clone"]
-    private static let longRunningDockerSubcommands: Set<String> = ["build", "test", "pull", "up", "verify", "debug"]
+    private static let longRunningDockerSubcommands: Set<String> = [
+        "build", "test", "pull", "up", "verify", "debug", "migrate-ccache", "tune-vm"
+    ]
 
     static func inferDefaultExecTimeout(scriptOrExecPath: String, args: [String]) -> Double {
         let joined = ([scriptOrExecPath] + args).joined(separator: " ")
         if scriptOrExecPath.hasSuffix("/poll_ci.py") || args.contains(where: { $0.hasSuffix("poll_ci.py") }) {
-            // Match inner `--timeout-seconds <T>` + 90s buffer so Sidehatch never kills poll_ci.py prematurely
             for (idx, tok) in args.enumerated() {
                 if tok == "--timeout-seconds", idx + 1 < args.count, let inner = Double(args[idx + 1]) {
-                    return min(1800.0, max(720.0, inner + 90.0))
+                    return min(ProcessRunner.maxAllowedTimeoutSeconds, max(720.0, inner + 90.0))
                 }
                 if tok.hasPrefix("--timeout-seconds="),
                    let inner = Double(tok.dropFirst("--timeout-seconds=".count)) {
-                    return min(1800.0, max(720.0, inner + 90.0))
+                    return min(ProcessRunner.maxAllowedTimeoutSeconds, max(720.0, inner + 90.0))
                 }
             }
             return 900.0
         }
         if scriptOrExecPath.hasSuffix("/ci_docker.py") || args.contains(where: { $0.hasSuffix("ci_docker.py") }) {
             if args.contains(where: { longRunningDockerSubcommands.contains($0) }) {
-                return 1800.0
+                return 3600.0
             }
             return 300.0
         }
         if joined.contains("pb_local.py") || joined.contains("pb_remote.py") {
-            return 1800.0
+            return 3600.0
         }
-        return 240.0
+        return 300.0
     }
 
     static func resolveRealBinaryPath(named name: String, excludingDir: String) -> String {
@@ -114,9 +144,10 @@ private enum ShimDispatcher {
                         kind: .exec,
                         cwd: cwd,
                         timeoutSeconds: timeout,
+                        streamOutput: true,
                         exec: ExecRequestPayload(profileId: matched.id, executable: "python3", args: args)
                     )
-                    return emitAndReturn(AirlockClient.send(req, layout: layout))
+                    return emitAndReturn(sendWithLiveTerminalStreaming(req, layout: layout))
                 }
             }
             execRealBinary(named: invokedName, argv: args, excludingDir: layout.shimsDir.path)
@@ -135,9 +166,10 @@ private enum ShimDispatcher {
                     kind: .exec,
                     cwd: cwd,
                     timeoutSeconds: timeout,
+                    streamOutput: true,
                     exec: ExecRequestPayload(profileId: prof.id, executable: execPath, args: args)
                 )
-                return emitAndReturn(AirlockClient.send(req, layout: layout))
+                return emitAndReturn(sendWithLiveTerminalStreaming(req, layout: layout))
             }
         }
 
@@ -146,11 +178,13 @@ private enum ShimDispatcher {
 }
 
 private func emitAndReturn(_ resp: AirlockResponse) -> Int32 {
-    if !resp.stdout.isEmpty {
-        FileHandle.standardOutput.write(Data(resp.stdout.utf8))
-    }
-    if !resp.stderr.isEmpty {
-        FileHandle.standardError.write(Data(resp.stderr.utf8))
+    if !resp.streamedLive {
+        if !resp.stdout.isEmpty {
+            FileHandle.standardOutput.write(Data(resp.stdout.utf8))
+        }
+        if !resp.stderr.isEmpty {
+            FileHandle.standardError.write(Data(resp.stderr.utf8))
+        }
     }
     return resp.exitCode
 }
@@ -234,7 +268,6 @@ private func runReloadCommand(rest: [String], cwd: String, layout: AirlockLayout
     let verifyDeadline = Date().addingTimeInterval(12.0)
     var newPID: Int32?
 
-    // Wait briefly for the old daemon to stop and the replacement Sidehatch.app to take over notify.fifo
     Thread.sleep(forTimeInterval: 0.35)
     while Date() < verifyDeadline {
         let ping = AirlockClient.send(
@@ -329,7 +362,6 @@ private func runSelfUpdateCommand(rest: [String], cwd: String, layout: AirlockLa
 
     let makeBin = ExecutionEngine.resolveSystemTool("make")
     var buildEnv = ProcessRunner.buildHostEnvironment(envFiles: [])
-    // Exclude Sidehatch shims while compiling Sidehatch itself
     let excludedCanonical = PathUtils.canonicalPath(layout.shimsDir.path)
     buildEnv["PATH"] = (buildEnv["PATH"] ?? "")
         .split(separator: ":")
@@ -365,7 +397,7 @@ private func runSelfUpdateCommand(rest: [String], cwd: String, layout: AirlockLa
         return emitAndReturn(installRes)
     }
 
-    let gc = GitRelay.pruneStaleRelays(layout: layout, maxIdleSeconds: 3 * 86400, removeLegacyUnprefixedNow: true)
+    let gc = GitRelay.pruneStaleRelays(layout: layout, maxIdleSeconds: 30 * 86400, removeLegacyUnprefixedNow: true)
     if gc.removedCount > 0 {
         let mib = Double(gc.reclaimedBytes) / (1024.0 * 1024.0)
         print(String(format: "[sidehatch self-update] Reclaimed %d stale git-relay repo(s) (%.1f MiB).", gc.removedCount, mib))
@@ -523,9 +555,10 @@ private func runDirectCLI(args: [String], layout: AirlockLayout) -> Int32 {
             kind: .exec,
             cwd: cwd,
             timeoutSeconds: resolvedTimeout,
+            streamOutput: true,
             exec: ExecRequestPayload(profileId: profileId, executable: executable, args: execArgs)
         )
-        return emitAndReturn(AirlockClient.send(req, layout: layout))
+        return emitAndReturn(sendWithLiveTerminalStreaming(req, layout: layout))
 
     case "policy":
         guard rest.first == "propose" else {
@@ -580,7 +613,7 @@ private func runDirectCLI(args: [String], layout: AirlockLayout) -> Int32 {
         return runSelfUpdateCommand(rest: rest, cwd: cwd, layout: layout)
 
     case "gc":
-        var maxAgeHours: Double = 72.0
+        var maxAgeHours: Double = 720.0
         var i = 0
         while i < rest.count {
             if rest[i] == "--max-age-hours", i + 1 < rest.count, let h = Double(rest[i + 1]) {

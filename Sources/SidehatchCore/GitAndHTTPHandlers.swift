@@ -1,7 +1,7 @@
 import Foundation
 
 extension ExecutionEngine {
-    func handleGit(args rawArgs: [String], cwd: String?, timeout: Double) -> AirlockResponse {
+    func handleGit(args rawArgs: [String], cwd: String?, timeout: Double, liveStream: ProcessRunner.LiveStreamConfig? = nil) -> AirlockResponse {
         let started = Date()
         var idx = 0
         var explicitRepo: String?
@@ -135,7 +135,8 @@ extension ExecutionEngine {
             args: ["-C", baseDir, subcmd] + subArgs,
             cwd: baseDir,
             env: ProcessRunner.buildHostEnvironment(envFiles: []),
-            timeout: timeout
+            timeout: timeout,
+            liveStream: liveStream
         )
         let elapsed = Int(Date().timeIntervalSince(started) * 1000)
         let excerpt = result.exitCode == 0 ? nil : ProcessRunner.extractErrorExcerpt(stderr: result.stderr, stdout: result.stdout)

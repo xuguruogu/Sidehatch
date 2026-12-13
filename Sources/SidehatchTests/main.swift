@@ -630,6 +630,98 @@ func testSerializedWriteApprovalAndStaleIPCReaper() throws {
     print("[PASS] testSerializedWriteApprovalAndStaleIPCReaper")
 }
 
+func testLiveOutputStreaming7200sTimeoutAndShimPathExclusion() throws {
+    check(ProcessRunner.maxAllowedTimeoutSeconds == 7200.0, "monorepo max timeout must be 7200s")
+    let dirs = ProcessRunner.defaultSearchDirectories().map(\.path)
+    check(!dirs.contains(where: { $0.hasSuffix("/.agents/sidehatch/shims") || $0.hasSuffix("/.agents/sidehatch/bin") }),
+          "defaultSearchDirectories must exclude Sidehatch shims/bin to prevent recursive dispatch")
+
+    let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("sidehatch-stream-\(UUID().uuidString)", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+    let layout = AirlockLayout(baseDir: tmpDir)
+    let store = SealedPolicyStore(fileURL: tmpDir.appendingPathComponent("sealed.json"), secretBackend: InMemorySecretBackend())
+    let engine = try ExecutionEngine(policyStore: store, layout: layout)
+
+    let scriptsDir = tmpDir.appendingPathComponent("scripts", isDirectory: true)
+    try FileManager.default.createDirectory(at: scriptsDir, withIntermediateDirectories: true)
+    let streamScript = scriptsDir.appendingPathComponent("ninja_progress.py")
+    let scriptCode = """
+    import sys, time
+    sys.stdout.write("[1/3] Compiling part 1\\n")
+    sys.stdout.flush()
+    time.sleep(0.35)
+    sys.stderr.write("warning: sample diagnostic\\n")
+    sys.stderr.flush()
+    time.sleep(0.35)
+    sys.stdout.write("[3/3] Linking target\\n")
+    sys.stdout.flush()
+    """
+    try scriptCode.write(to: streamScript, atomically: true, encoding: .utf8)
+    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: streamScript.path)
+
+    try engine.updatePersistentPolicy { data in
+        data.profiles = [
+            CapabilityProfile(
+                id: "stream-prof",
+                displayName: "Stream Runner",
+                kind: .proxiedExec,
+                allowedHosts: ["localhost"],
+                allowedDirectories: [scriptsDir.path],
+                enforceChildSandbox: false
+            )
+        ]
+    }
+
+    let server = AirlockServer(layout: layout, handlerWithRequestID: { req, reqID in
+        engine.handle(req, reqID: reqID)
+    })
+    try server.start()
+    defer { server.stop() }
+
+    let started = Date()
+    nonisolated(unsafe) var firstChunkLatency: TimeInterval? = nil
+    nonisolated(unsafe) var liveOut = Data()
+    nonisolated(unsafe) var liveErr = Data()
+    let chunkLock = NSLock()
+
+    let resp = AirlockClient.send(
+        AirlockRequest(
+            kind: .exec,
+            cwd: tmpDir.path,
+            timeoutSeconds: 30,
+            streamOutput: true,
+            exec: ExecRequestPayload(executable: "python3", args: [streamScript.path])
+        ),
+        layout: layout
+    ) { outChunk, errChunk in
+        chunkLock.lock()
+        if firstChunkLatency == nil && (!outChunk.isEmpty || !errChunk.isEmpty) {
+            firstChunkLatency = Date().timeIntervalSince(started)
+        }
+        liveOut.append(outChunk)
+        liveErr.append(errChunk)
+        chunkLock.unlock()
+    }
+    let totalElapsed = Date().timeIntervalSince(started)
+
+    check(resp.ok && resp.exitCode == 0, "streamed exec failed: \(resp.stderr)")
+    check(resp.streamedLive == true, "response must mark streamedLive == true")
+    if let first = firstChunkLatency {
+        check(first < totalElapsed - 0.25, "first chunk (\(first)s) must arrive well before process exit (\(totalElapsed)s)")
+    } else {
+        check(false, "did not receive live output chunks before completion")
+    }
+    let outText = String(decoding: liveOut, as: UTF8.self)
+    let errText = String(decoding: liveErr, as: UTF8.self)
+    check(outText.contains("[1/3] Compiling part 1") && outText.contains("[3/3] Linking target"), "live stdout missing lines: \(outText)")
+    check(errText.contains("warning: sample diagnostic"), "live stderr missing diagnostic: \(errText)")
+
+    let remainingStreams = (try? FileManager.default.contentsOfDirectory(atPath: layout.streamsDir.path)) ?? []
+    check(remainingStreams.isEmpty, "temporary stream files must be unlinked after completion, found \(remainingStreams)")
+    print("[PASS] testLiveOutputStreaming7200sTimeoutAndShimPathExclusion")
+}
+
 do {
     testHostMatcherAndGitURLParsing()
     testGitFlagAllowlist()
@@ -643,7 +735,8 @@ do {
     try testProcessGroupTimeoutKillsGrandchildrenWithoutPipeHang()
     try testConcurrentAtomicAuditAppendAndCorruptionSelfHeal()
     try testSerializedWriteApprovalAndStaleIPCReaper()
-    print("ALL 12 SIDEHATCH TEST SUITES PASSED")
+    try testLiveOutputStreaming7200sTimeoutAndShimPathExclusion()
+    print("ALL 13 SIDEHATCH TEST SUITES PASSED")
 } catch {
     fputs("FAIL: uncaught error: \(error)\n", stderr)
     exit(1)

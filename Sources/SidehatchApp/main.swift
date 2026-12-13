@@ -62,9 +62,9 @@ final class SidehatchAppDelegate: NSObject, NSApplicationDelegate {
         engine.publishManifestAndNotify()
 
         let activeEngine = self.engine!
-        server = AirlockServer(layout: layout) { req in
-            activeEngine.handle(req)
-        }
+        server = AirlockServer(layout: layout, handlerWithRequestID: { req, reqID in
+            activeEngine.handle(req, reqID: reqID)
+        })
 
         do {
             try server.start()

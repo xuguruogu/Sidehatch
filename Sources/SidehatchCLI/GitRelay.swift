@@ -66,8 +66,8 @@ enum GitRelay {
             return AirlockResponse(ok: false, exitCode: 2, stderr: "Sidehatch git: \(parseRes.error ?? "disallowed flag")\n")
         }
 
-        // Opportunistically sweep legacy per-worktree `<24hex>.git` relay dirs in the background / inline fast check
-        _ = pruneStaleRelays(layout: layout, maxIdleSeconds: 3 * 86400, removeLegacyUnprefixedNow: true)
+        // Opportunistically sweep legacy per-worktree `<24hex>.git` relay dirs while retaining active common-* relays for 30 days
+        _ = pruneStaleRelays(layout: layout, maxIdleSeconds: 30 * 86400, removeLegacyUnprefixedNow: true)
 
         switch subcmd {
         case "ls-remote":
@@ -623,6 +623,8 @@ enum GitRelay {
     }
 
     /// Initializes and seeds the shared common bare relay under an already-held exclusive `flock`.
+    /// Optimized for multi-GiB monorepos (e.g. 1.6 GiB `fkvsql/.git`): seeds remote tracking refs only once on
+    /// cold relay initialization and skips redundant local pushes on subsequent `git fetch` invocations.
     private static func configureLockedRelayRepo(
         relayURL: URL,
         repoTop: String,
@@ -631,7 +633,8 @@ enum GitRelay {
         currBranch: String?,
         seedAllLocalHeads: Bool,
         realGitPath: String,
-        env: [String: String]
+        env: [String: String],
+        localSyncTimeout: Double
     ) -> Bool {
         let relayPath = relayURL.path
         if !FileManager.default.fileExists(atPath: relayURL.appendingPathComponent("HEAD").path) {
@@ -660,28 +663,39 @@ enum GitRelay {
             timeout: 5
         )
 
-        // Seed only current branch / delta refs rather than blind unpruned branches across 30 worktrees
+        let relayAlreadyWarm = hasRefsUnder(repoDir: relayPath, prefix: "refs/remotes/\(remoteName)", realGitPath: realGitPath, env: env)
+            || hasRefsUnder(repoDir: relayPath, prefix: "refs/heads", realGitPath: realGitPath, env: env)
+            || hasRefsUnder(repoDir: relayPath, prefix: "refs/sidehatch_seed", realGitPath: realGitPath, env: env)
+
         var pushSpecs: [String] = []
         if seedAllLocalHeads {
             if let branch = currBranch {
                 pushSpecs.append("+refs/heads/\(branch):refs/heads/\(branch)")
             } else if hasRefsUnder(repoDir: repoTop, prefix: "refs/heads", realGitPath: realGitPath, env: env) {
                 pushSpecs.append("+refs/heads/*:refs/heads/*")
+            } else {
+                pushSpecs.append("+HEAD:refs/heads/__sidehatch_detached")
             }
-        } else if let branch = currBranch {
-            pushSpecs.append("+refs/heads/\(branch):refs/sidehatch_seed/heads/\(branch)")
+            if hasRefsUnder(repoDir: repoTop, prefix: "refs/tags", realGitPath: realGitPath, env: env) && !relayAlreadyWarm {
+                pushSpecs.append("+refs/tags/*:refs/tags/*")
+            }
+        } else if !relayAlreadyWarm {
+            if let branch = currBranch {
+                pushSpecs.append("+refs/heads/\(branch):refs/sidehatch_seed/heads/\(branch)")
+            }
         }
-        if hasRefsUnder(repoDir: repoTop, prefix: "refs/remotes/\(remoteName)", realGitPath: realGitPath, env: env) {
+
+        if !relayAlreadyWarm && hasRefsUnder(repoDir: repoTop, prefix: "refs/remotes/\(remoteName)", realGitPath: realGitPath, env: env) {
             pushSpecs.append("+refs/remotes/\(remoteName)/*:refs/remotes/\(remoteName)/*")
         }
 
         if !pushSpecs.isEmpty {
             _ = ProcessRunner.runSubprocess(
                 executable: realGitPath,
-                args: ["-C", repoTop, "push", "--quiet", "--force", relayPath] + pushSpecs,
+                args: ["-C", repoTop, "push", "--quiet", "--thin", "--force", relayPath] + pushSpecs,
                 cwd: repoTop,
                 env: env,
-                timeout: 120
+                timeout: localSyncTimeout
             )
         }
 
@@ -729,6 +743,7 @@ enum GitRelay {
         timeoutSeconds: Double,
         block: (String) -> AirlockResponse
     ) -> (relayPath: String, response: AirlockResponse)? {
+        let localSyncTimeout = max(300.0, min(1800.0, timeoutSeconds))
         let primaryRoot = ensureRelayRootDirectory(layout: layout, fallbackTmp: false)
         let primaryURL = relayDirectoryURL(in: primaryRoot, commonGitDir: commonGitDir)
         try? FileManager.default.createDirectory(at: primaryURL, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
@@ -742,7 +757,8 @@ enum GitRelay {
                 currBranch: currBranch,
                 seedAllLocalHeads: seedAllLocalHeads,
                 realGitPath: realGitPath,
-                env: cleanEnv
+                env: cleanEnv,
+                localSyncTimeout: localSyncTimeout
             ) else {
                 return AirlockResponse(ok: false, exitCode: 1, stderr: "Sidehatch git: failed initializing relay repo.\n")
             }
@@ -766,7 +782,8 @@ enum GitRelay {
                     currBranch: currBranch,
                     seedAllLocalHeads: seedAllLocalHeads,
                     realGitPath: realGitPath,
-                    env: cleanEnv
+                    env: cleanEnv,
+                    localSyncTimeout: localSyncTimeout
                 ) else {
                     return resp
                 }
