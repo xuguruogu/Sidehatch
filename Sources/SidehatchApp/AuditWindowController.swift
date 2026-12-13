@@ -9,7 +9,7 @@ public final class AuditWindowController: NSWindowController, NSTableViewDataSou
     private var filteredEntries: [AuditEntry] = []
 
     private let filterSegment = NSSegmentedControl(
-        labels: ["All", "Allowed", "Blocked", "Writes"],
+        labels: ["All", "OK", "Failed", "Blocked", "Writes"],
         trackingMode: .selectOne,
         target: nil,
         action: nil
@@ -30,14 +30,14 @@ public final class AuditWindowController: NSWindowController, NSTableViewDataSou
     public init(engine: ExecutionEngine) {
         self.engine = engine
         let win = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 860, height: 520),
+            contentRect: NSRect(x: 0, y: 0, width: 900, height: 540),
             styleMask: [.titled, .closable, .miniaturizable, .resizable],
             backing: .buffered,
             defer: false
         )
         win.title = "Sidehatch Audit Log"
         win.backgroundColor = .windowBackgroundColor
-        win.minSize = NSSize(width: 680, height: 380)
+        win.minSize = NSSize(width: 720, height: 390)
         win.isReleasedWhenClosed = false
         win.center()
         super.init(window: win)
@@ -79,12 +79,12 @@ public final class AuditWindowController: NSWindowController, NSTableViewDataSou
         filterSegment.target = self
         filterSegment.action = #selector(filterChanged)
 
-        searchField.placeholderString = "Filter profile, command, domain, or reason (⌘F)..."
+        searchField.placeholderString = "Filter profile, command, domain, exit code, or error (⌘F)..."
         searchField.delegate = self
         searchField.target = self
         searchField.action = #selector(filterChanged)
         searchField.translatesAutoresizingMaskIntoConstraints = false
-        searchField.widthAnchor.constraint(greaterThanOrEqualToConstant: 260).isActive = true
+        searchField.widthAnchor.constraint(greaterThanOrEqualToConstant: 250).isActive = true
 
         countLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium)
         countLabel.textColor = .secondaryLabelColor
@@ -123,11 +123,11 @@ public final class AuditWindowController: NSWindowController, NSTableViewDataSou
 
         let cols: [(String, String, CGFloat, CGFloat)] = [
             ("time", "Time", 108, 124),
-            ("status", "Outcome", 86, 98),
+            ("status", "Outcome", 98, 114),
             ("tier", "Tier", 58, 70),
             ("profile", "Profile", 122, 175),
-            ("duration", "Latency", 74, 92),
-            ("summary", "Request & Details", 350, 1400)
+            ("duration", "Latency", 76, 94),
+            ("summary", "Request & Details", 360, 1400)
         ]
         for (id, title, width, maxW) in cols {
             let col = NSTableColumn(identifier: NSUserInterfaceItemIdentifier(id))
@@ -145,7 +145,7 @@ public final class AuditWindowController: NSWindowController, NSTableViewDataSou
         detailScroll.borderType = .bezelBorder
         detailScroll.translatesAutoresizingMaskIntoConstraints = false
 
-        let tv = NSTextView(frame: NSRect(x: 0, y: 0, width: 820, height: 92))
+        let tv = NSTextView(frame: NSRect(x: 0, y: 0, width: 860, height: 104))
         tv.isEditable = false
         tv.isSelectable = true
         tv.font = NSFont.monospacedSystemFont(ofSize: 11.5, weight: .regular)
@@ -171,7 +171,7 @@ public final class AuditWindowController: NSWindowController, NSTableViewDataSou
             detailScroll.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 16),
             detailScroll.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -16),
             detailScroll.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -14),
-            detailScroll.heightAnchor.constraint(equalToConstant: 96)
+            detailScroll.heightAnchor.constraint(equalToConstant: 108)
         ])
     }
 
@@ -188,23 +188,40 @@ public final class AuditWindowController: NSWindowController, NSTableViewDataSou
         let seg = filterSegment.selectedSegment
 
         filteredEntries = allEntries.filter { entry in
+            let kind = entry.outcomeKind
             switch seg {
-            case 1: if !entry.allowed { return false }
-            case 2: if entry.allowed { return false }
-            case 3: if entry.tier != .write { return false }
-            default: break
+            case 1:
+                if kind != .succeeded { return false }
+            case 2:
+                switch kind {
+                case .failed, .timedOut: break
+                default: return false
+                }
+            case 3:
+                if kind != .blocked { return false }
+            case 4:
+                if entry.tier != .write { return false }
+            default:
+                break
             }
             if query.isEmpty { return true }
-            let hay = "\(entry.profileId) \(entry.summary) \(entry.reason ?? "") \(entry.tier.rawValue)".lowercased()
+            let codeText = entry.exitCode.map { "exit \($0)" } ?? ""
+            let hay = "\(entry.profileId) \(entry.summary) \(entry.reason ?? "") \(entry.errorExcerpt ?? "") \(codeText) \(entry.tier.rawValue)".lowercased()
             return hay.contains(query)
         }
 
-        let blockedCount = filteredEntries.filter { !$0.allowed }.count
-        if blockedCount > 0 {
-            countLabel.stringValue = "\(filteredEntries.count) shown · \(blockedCount) blocked"
-        } else {
-            countLabel.stringValue = "\(filteredEntries.count) shown"
-        }
+        let blockedCount = filteredEntries.filter { $0.outcomeKind == .blocked }.count
+        let failedCount = filteredEntries.filter {
+            switch $0.outcomeKind {
+            case .failed, .timedOut: return true
+            default: return false
+            }
+        }.count
+
+        var parts = ["\(filteredEntries.count) shown"]
+        if failedCount > 0 { parts.append("\(failedCount) failed") }
+        if blockedCount > 0 { parts.append("\(blockedCount) blocked") }
+        countLabel.stringValue = parts.joined(separator: " · ")
         clearButton?.isEnabled = !allEntries.isEmpty
 
         let prevRow = tableView.selectedRow
@@ -264,10 +281,17 @@ public final class AuditWindowController: NSWindowController, NSTableViewDataSou
             cell.stringValue = timeFormatter.string(from: entry.timestamp)
         case "status":
             cell.font = NSFont.systemFont(ofSize: 11.5, weight: .semibold)
-            if entry.allowed {
+            switch entry.outcomeKind {
+            case .succeeded:
                 cell.textColor = .systemGreen
-                cell.stringValue = "● Allowed"
-            } else {
+                cell.stringValue = "● OK"
+            case .timedOut:
+                cell.textColor = .systemOrange
+                cell.stringValue = "⏱ Timeout"
+            case .failed(let code):
+                cell.textColor = .systemOrange
+                cell.stringValue = entry.exitCode != nil ? "⚠ Exit \(code)" : "⚠ Non-Zero"
+            case .blocked:
                 cell.textColor = .systemRed
                 cell.stringValue = "✕ Blocked"
             }
@@ -285,8 +309,9 @@ public final class AuditWindowController: NSWindowController, NSTableViewDataSou
             cell.stringValue = "\(entry.durationMs) ms"
         case "summary":
             cell.font = NSFont.monospacedSystemFont(ofSize: 11.5, weight: .regular)
-            let fullText = (entry.reason?.isEmpty == false)
-                ? "\(entry.summary)  —  \(entry.reason!)"
+            let suffix = entry.reason ?? entry.errorExcerpt
+            let fullText = (suffix?.isEmpty == false)
+                ? "\(entry.summary)  —  \(suffix!)"
                 : entry.summary
             cell.stringValue = fullText
             wrap.toolTip = fullText
@@ -306,13 +331,23 @@ public final class AuditWindowController: NSWindowController, NSTableViewDataSou
     private func updateDetailPane(for row: Int) {
         guard row >= 0 && row < filteredEntries.count else { return }
         let e = filteredEntries[row]
+        let outcomeLabel: String
+        switch e.outcomeKind {
+        case .succeeded: outcomeLabel = "ALLOWED (EXIT 0)"
+        case .timedOut: outcomeLabel = "ALLOWED -> TIMED OUT (EXIT 124)"
+        case .failed(let code): outcomeLabel = e.exitCode != nil ? "ALLOWED -> FAILED (EXIT \(code))" : "NON-ZERO EXIT (LEGACY)"
+        case .blocked: outcomeLabel = "BLOCKED BY POLICY"
+        }
         var lines = [
-            "Time    : \(timeFormatter.string(from: e.timestamp))   |   Outcome: \(e.allowed ? "ALLOWED" : "BLOCKED")   |   Tier: \(e.tier.rawValue.uppercased())   |   Latency: \(e.durationMs) ms",
+            "Time    : \(timeFormatter.string(from: e.timestamp))   |   Outcome: \(outcomeLabel)   |   Tier: \(e.tier.rawValue.uppercased())   |   Latency: \(e.durationMs) ms",
             "Profile : \(e.profileId)",
             "Request : \(e.summary)"
         ]
         if let r = e.reason, !r.isEmpty {
             lines.append("Reason  : \(r)")
+        }
+        if let err = e.errorExcerpt, !err.isEmpty {
+            lines.append("Error   : \(err)")
         }
         detailTextView.textColor = .labelColor
         detailTextView.string = lines.joined(separator: "\n")

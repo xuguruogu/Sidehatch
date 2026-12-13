@@ -3,6 +3,7 @@ import Foundation
 
 public enum ProcessRunner {
     private static let maxOutputCharacters = 4 * 1024 * 1024
+    private static let maxOutputBytes = 12 * 1024 * 1024
 
     private static let allowedGitBoolFlags: Set<String> = [
         "-q", "--quiet", "-v", "--verbose", "-p", "--prune", "--prune-tags",
@@ -228,6 +229,87 @@ public enum ProcessRunner {
         return env
     }
 
+    private final class PipeAccumulator: @unchecked Sendable {
+        private let lock = NSLock()
+        private var fd: Int32
+        private var head = Data()
+        private var tail = Data()
+        private var totalBytes = 0
+
+        init(fd: Int32) {
+            self.fd = fd
+        }
+
+        func drainUntilEOF() {
+            var buf = [UInt8](repeating: 0, count: 32768)
+            let halfCap = ProcessRunner.maxOutputBytes / 2
+            while true {
+                let currentFD: Int32 = {
+                    lock.lock()
+                    defer { lock.unlock() }
+                    return fd
+                }()
+                if currentFD < 0 { break }
+                let n = Darwin.read(currentFD, &buf, buf.count)
+                if n < 0 {
+                    if errno == EINTR { continue }
+                    break
+                }
+                if n == 0 { break }
+
+                lock.lock()
+                totalBytes += n
+                if head.count < halfCap {
+                    let takeHead = min(n, halfCap - head.count)
+                    head.append(buf, count: takeHead)
+                    if takeHead < n {
+                        buf.withUnsafeBufferPointer { ptr in
+                            if let base = ptr.baseAddress {
+                                tail.append(base.advanced(by: takeHead), count: n - takeHead)
+                            }
+                        }
+                    }
+                } else {
+                    tail.append(buf, count: n)
+                    if tail.count > halfCap {
+                        tail.removeFirst(tail.count - halfCap)
+                    }
+                }
+                lock.unlock()
+            }
+            closeFD()
+        }
+
+        func closeFD() {
+            lock.lock()
+            let old = fd
+            fd = -1
+            lock.unlock()
+            if old >= 0 {
+                Darwin.close(old)
+            }
+        }
+
+        func renderedString() -> String {
+            lock.lock()
+            let h = head
+            let t = tail
+            let total = totalBytes
+            lock.unlock()
+
+            if t.isEmpty {
+                return ProcessRunner.truncate(String(decoding: h, as: UTF8.self))
+            }
+            let combined = String(decoding: h, as: UTF8.self)
+                + (total > h.count + t.count ? "\n... [Sidehatch truncated \(total - h.count - t.count) bytes] ...\n" : "")
+                + String(decoding: t, as: UTF8.self)
+            return ProcessRunner.truncate(combined)
+        }
+    }
+
+    /// Spawns `executable` inside a dedicated POSIX process group (`PGID == childPID`).
+    /// On timeout, signals the entire process group (`SIGTERM` -> 2s grace -> `SIGKILL`) and bounds
+    /// pipe drain so grand-children holding inherited stdout/stderr descriptors can never wedge a worker thread.
     public static func runSubprocess(
         executable: String,
         args: [String],
@@ -235,59 +317,177 @@ public enum ProcessRunner {
         env: [String: String],
         timeout: Double
     ) -> AirlockResponse {
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: executable)
-        proc.arguments = args
-        if let cwd = cwd, FileManager.default.fileExists(atPath: cwd) {
-            proc.currentDirectoryURL = URL(fileURLWithPath: cwd)
+        var outPipe: [Int32] = [-1, -1]
+        var errPipe: [Int32] = [-1, -1]
+        guard Darwin.pipe(&outPipe) == 0 else {
+            return AirlockResponse(ok: false, exitCode: 1, stderr: "Sidehatch pipe() failed: \(String(cString: strerror(errno)))\n")
         }
-        proc.environment = env
+        guard Darwin.pipe(&errPipe) == 0 else {
+            Darwin.close(outPipe[0]); Darwin.close(outPipe[1])
+            return AirlockResponse(ok: false, exitCode: 1, stderr: "Sidehatch pipe() failed: \(String(cString: strerror(errno)))\n")
+        }
 
-        let outPipe = Pipe()
-        let errPipe = Pipe()
-        proc.standardOutput = outPipe
-        proc.standardError = errPipe
+        _ = Darwin.fcntl(outPipe[0], F_SETFD, FD_CLOEXEC)
+        _ = Darwin.fcntl(outPipe[1], F_SETFD, FD_CLOEXEC)
+        _ = Darwin.fcntl(errPipe[0], F_SETFD, FD_CLOEXEC)
+        _ = Darwin.fcntl(errPipe[1], F_SETFD, FD_CLOEXEC)
 
-        nonisolated(unsafe) var outData = Data()
-        nonisolated(unsafe) var errData = Data()
+        let devNull = Darwin.open("/dev/null", O_RDONLY | O_CLOEXEC)
+
+        var fileActions: posix_spawn_file_actions_t? = nil
+        posix_spawn_file_actions_init(&fileActions)
+        defer { posix_spawn_file_actions_destroy(&fileActions) }
+
+        if devNull >= 0 {
+            posix_spawn_file_actions_adddup2(&fileActions, devNull, STDIN_FILENO)
+        }
+        posix_spawn_file_actions_adddup2(&fileActions, outPipe[1], STDOUT_FILENO)
+        posix_spawn_file_actions_adddup2(&fileActions, errPipe[1], STDERR_FILENO)
+        posix_spawn_file_actions_addclose(&fileActions, outPipe[0])
+        posix_spawn_file_actions_addclose(&fileActions, outPipe[1])
+        posix_spawn_file_actions_addclose(&fileActions, errPipe[0])
+        posix_spawn_file_actions_addclose(&fileActions, errPipe[1])
+        if devNull > STDERR_FILENO {
+            posix_spawn_file_actions_addclose(&fileActions, devNull)
+        }
+        if let cwd = cwd, FileManager.default.fileExists(atPath: cwd) {
+            _ = cwd.withCString { posix_spawn_file_actions_addchdir_np(&fileActions, $0) }
+        }
+
+        var spawnAttr: posix_spawnattr_t? = nil
+        posix_spawnattr_init(&spawnAttr)
+        defer { posix_spawnattr_destroy(&spawnAttr) }
+        posix_spawnattr_setflags(&spawnAttr, Int16(POSIX_SPAWN_SETPGROUP))
+        posix_spawnattr_setpgroup(&spawnAttr, 0)
+
+        let cArgv: [UnsafeMutablePointer<CChar>?] = ([executable] + args).map { strdup($0) } + [nil]
+        defer { for ptr in cArgv { if let p = ptr { free(p) } } }
+
+        let cEnvp: [UnsafeMutablePointer<CChar>?] = env.map { strdup("\($0.key)=\($0.value)") } + [nil]
+        defer { for ptr in cEnvp { if let p = ptr { free(p) } } }
+
+        var childPID: pid_t = 0
+        let spawnErr = executable.withCString { execPtr in
+            cArgv.withUnsafeBufferPointer { argvBuf in
+                cEnvp.withUnsafeBufferPointer { envpBuf in
+                    Darwin.posix_spawn(
+                        &childPID,
+                        execPtr,
+                        &fileActions,
+                        &spawnAttr,
+                        argvBuf.baseAddress,
+                        envpBuf.baseAddress
+                    )
+                }
+            }
+        }
+
+        Darwin.close(outPipe[1])
+        Darwin.close(errPipe[1])
+        if devNull >= 0 { Darwin.close(devNull) }
+
+        guard spawnErr == 0, childPID > 0 else {
+            Darwin.close(outPipe[0])
+            Darwin.close(errPipe[0])
+            return AirlockResponse(
+                ok: false,
+                exitCode: 1,
+                stderr: "Sidehatch failed launching \(executable): \(String(cString: strerror(spawnErr)))\n"
+            )
+        }
+
+        let outAcc = PipeAccumulator(fd: outPipe[0])
+        let errAcc = PipeAccumulator(fd: errPipe[0])
         let ioGroup = DispatchGroup()
 
         ioGroup.enter()
         DispatchQueue.global(qos: .userInitiated).async {
-            outData = outPipe.fileHandleForReading.readDataToEndOfFile()
+            outAcc.drainUntilEOF()
             ioGroup.leave()
         }
         ioGroup.enter()
         DispatchQueue.global(qos: .userInitiated).async {
-            errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+            errAcc.drainUntilEOF()
             ioGroup.leave()
         }
 
-        do {
-            try proc.run()
-        } catch {
-            return AirlockResponse(ok: false, exitCode: 1, stderr: "Sidehatch failed launching \(executable): \(error)\n")
-        }
-
-        let deadline = DispatchTime.now() + max(1.0, min(1800.0, timeout))
         let doneSem = DispatchSemaphore(value: 0)
-        proc.terminationHandler = { _ in doneSem.signal() }
-
-        var timedOut = false
-        if doneSem.wait(timeout: deadline) == .timedOut {
-            timedOut = true
-            proc.terminate()
-            _ = doneSem.wait(timeout: .now() + .seconds(2))
+        let procQueue = DispatchQueue(label: "dev.sidehatch.proc.\(childPID)")
+        let procSource = DispatchSource.makeProcessSource(identifier: childPID, eventMask: .exit, queue: procQueue)
+        procSource.setEventHandler {
+            doneSem.signal()
         }
-        ioGroup.wait()
+        procSource.resume()
 
-        let outStr = truncate(String(data: outData, encoding: .utf8) ?? "")
-        var errStr = truncate(String(data: errData, encoding: .utf8) ?? "")
+        // Guard against race where child exited before kqueue registration completed
+        var status: Int32 = 0
+        var reaped = false
+        if Darwin.waitpid(childPID, &status, WNOHANG) == childPID {
+            reaped = true
+            doneSem.signal()
+        }
+
+        let clampedTimeout = max(1.0, min(1800.0, timeout))
+        var timedOut = false
+
+        if !reaped && doneSem.wait(timeout: .now() + clampedTimeout) == .timedOut {
+            timedOut = true
+            let graceDeadline = Date().addingTimeInterval(2.5)
+            // Signal the entire process group once with SIGTERM so cleanup traps (e.g. ci_docker container reaper)
+            // complete cleanly. Because macOS wrapper stubs like `/usr/bin/python3` spawn the real interpreter as a
+            // child in the same PGID and exit immediately on SIGTERM, reap `childPID` and wait for the entire PGID
+            // (`kill(-childPID, 0) -> ESRCH`) to drain before escalating to SIGKILL.
+            if Darwin.kill(-childPID, SIGTERM) != 0 {
+                _ = Darwin.kill(childPID, SIGTERM)
+            }
+            let remainingForLeader = max(0.05, graceDeadline.timeIntervalSinceNow)
+            if doneSem.wait(timeout: .now() + remainingForLeader) == .timedOut {
+                _ = Darwin.kill(-childPID, SIGKILL)
+                _ = Darwin.kill(childPID, SIGKILL)
+            } else {
+                if Darwin.waitpid(childPID, &status, WNOHANG) == childPID {
+                    reaped = true
+                }
+                while Date() < graceDeadline {
+                    if Darwin.kill(-childPID, 0) != 0 && errno == ESRCH {
+                        break
+                    }
+                    Darwin.usleep(25_000)
+                }
+            }
+        }
+
+        procSource.cancel()
+        if !reaped {
+            while Darwin.waitpid(childPID, &status, 0) < 0 && errno == EINTR {}
+        }
+        if timedOut {
+            // Reap any remaining detached grandchildren inside the dedicated process group
+            _ = Darwin.kill(-childPID, SIGKILL)
+        }
+
+        // Bound pipe drain so an unkilled background daemon inheriting stdout/stderr can never wedge Sidehatch
+        if ioGroup.wait(timeout: .now() + .milliseconds(1200)) == .timedOut {
+            outAcc.closeFD()
+            errAcc.closeFD()
+            _ = ioGroup.wait(timeout: .now() + .milliseconds(300))
+        }
+
+        let outStr = outAcc.renderedString()
+        var errStr = errAcc.renderedString()
         if timedOut {
             errStr += "\nSidehatch: command timed out after \(Int(timeout))s.\n"
         }
-        let code: Int32 = timedOut ? 124 : proc.terminationStatus
-        return AirlockResponse(ok: code == 0, exitCode: code, stdout: outStr, stderr: errStr)
+
+        let exitCode: Int32
+        if timedOut {
+            exitCode = 124
+        } else if (status & 0x7f) == 0 {
+            exitCode = (status >> 8) & 0xff
+        } else {
+            exitCode = 128 + (status & 0x7f)
+        }
+        return AirlockResponse(ok: exitCode == 0, exitCode: exitCode, stdout: outStr, stderr: errStr)
     }
 
     public static func truncate(_ text: String) -> String {
@@ -296,5 +496,19 @@ public enum ProcessRunner {
         let prefix = text.prefix(half)
         let suffix = text.suffix(half)
         return "\(prefix)\n... [Sidehatch truncated \(text.count - maxOutputCharacters) chars] ...\n\(suffix)"
+    }
+
+    public static func extractErrorExcerpt(stderr: String, stdout: String, maxChars: Int = 240) -> String? {
+        let source = !stderr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? stderr : stdout
+        let lines = source
+            .components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        guard !lines.isEmpty else { return nil }
+        let joined = lines.suffix(3).joined(separator: " | ")
+        if joined.count <= maxChars {
+            return joined
+        }
+        return "…" + String(joined.suffix(maxChars - 1))
     }
 }

@@ -36,10 +36,15 @@ final class SidehatchAppDelegate: NSObject, NSApplicationDelegate {
         engine.approvalDelegate = approvalUI
 
         // Locate sibling `sidehatch` CLI inside the .app bundle (`Contents/MacOS/sidehatch`)
-        let macOSDir = URL(fileURLWithPath: CommandLine.arguments[0]).deletingLastPathComponent()
+        let execPath = URL(fileURLWithPath: CommandLine.arguments[0]).resolvingSymlinksInPath().path
+        let macOSDir = URL(fileURLWithPath: execPath).deletingLastPathComponent()
         let bundledCLI = macOSDir.appendingPathComponent("sidehatch").path
         if FileManager.default.isExecutableFile(atPath: bundledCLI) {
             engine.cliBinaryPathForShims = bundledCLI
+        }
+        let bundlePath = Bundle.main.bundlePath
+        if bundlePath.hasSuffix(".app") {
+            engine.bundlePathForVerification = bundlePath
         }
 
         setupStatusItem()
@@ -47,6 +52,11 @@ final class SidehatchAppDelegate: NSObject, NSApplicationDelegate {
         engine.onStateChanged = { @Sendable [weak self] in
             Task { @MainActor in
                 self?.handleEngineStateChanged()
+            }
+        }
+        engine.onReloadRequested = { @Sendable [weak self] in
+            Task { @MainActor in
+                self?.restartApp()
             }
         }
         engine.publishManifestAndNotify()
@@ -201,7 +211,7 @@ final class SidehatchAppDelegate: NSObject, NSApplicationDelegate {
             stateDescription = "Paused"
         } else if inflight > 0 {
             iconMode = .busy
-            stateDescription = "Active (Processing request...)"
+            stateDescription = "Active (Processing \(inflight) request\(inflight == 1 ? "" : "s")...)"
         } else {
             switch valve {
             case .locked:
@@ -391,7 +401,13 @@ final class SidehatchAppDelegate: NSObject, NSApplicationDelegate {
             let fmt = DateFormatter()
             fmt.dateFormat = "HH:mm:ss"
             for entry in audits.prefix(5) {
-                let mark = entry.allowed ? "✓" : "✕"
+                let mark: String
+                switch entry.outcomeKind {
+                case .succeeded: mark = "✓"
+                case .failed: mark = "⚠"
+                case .timedOut: mark = "⏱"
+                case .blocked: mark = "✕"
+                }
                 let shortSummary = entry.summary.count > 44 ? String(entry.summary.prefix(41)) + "..." : entry.summary
                 let line = "\(fmt.string(from: entry.timestamp))  \(mark)  \(entry.profileId) — \(shortSummary)"
                 let item = NSMenuItem(title: line, action: #selector(openAuditLog), keyEquivalent: "")
@@ -514,7 +530,7 @@ final class SidehatchAppDelegate: NSObject, NSApplicationDelegate {
     @objc private func showAboutPanel() {
         NSApp.activate(ignoringOtherApps: true)
         let credits = NSAttributedString(
-            string: "A Caffeine-style macOS menu-bar capability airlock for AI coding agents.\nZero-socket FIFO IPC · Keychain secret isolation · Domain-pinned Git & HTTPS.",
+            string: "A Caffeine-style macOS menu-bar capability airlock for AI coding agents.\nZero-socket FIFO IPC · Host Vault secret isolation · Domain-pinned Git & HTTPS.",
             attributes: [
                 .font: NSFont.systemFont(ofSize: 11.5),
                 .foregroundColor: NSColor.secondaryLabelColor
@@ -539,13 +555,59 @@ final class SidehatchAppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    @objc private func restartApp() {
-        let bundleURL = Bundle.main.bundleURL
+    private static func spawnDetachedDaemonExecutable(bundlePath: String) {
+        let execPath = URL(fileURLWithPath: bundlePath, isDirectory: true)
+            .appendingPathComponent("Contents/MacOS/SidehatchApp").path
+        guard FileManager.default.isExecutableFile(atPath: execPath) else { return }
+
+        var attr: posix_spawnattr_t? = nil
+        posix_spawnattr_init(&attr)
+        defer { posix_spawnattr_destroy(&attr) }
+        posix_spawnattr_setflags(&attr, Int16(POSIX_SPAWN_SETSID))
+
+        var actions: posix_spawn_file_actions_t? = nil
+        posix_spawn_file_actions_init(&actions)
+        defer { posix_spawn_file_actions_destroy(&actions) }
+        let devNull = Darwin.open("/dev/null", O_RDWR)
+        if devNull >= 0 {
+            posix_spawn_file_actions_adddup2(&actions, devNull, STDIN_FILENO)
+            posix_spawn_file_actions_adddup2(&actions, devNull, STDOUT_FILENO)
+            posix_spawn_file_actions_adddup2(&actions, devNull, STDERR_FILENO)
+            if devNull > STDERR_FILENO {
+                posix_spawn_file_actions_addclose(&actions, devNull)
+            }
+        }
+
+        let argv: [UnsafeMutablePointer<CChar>?] = [strdup(execPath), strdup("--replace"), nil]
+        defer { for p in argv { if let p = p { free(p) } } }
+
+        let envMap = ProcessRunner.buildHostEnvironment(envFiles: [])
+        let envp: [UnsafeMutablePointer<CChar>?] = envMap.map { strdup("\($0.key)=\($0.value)") } + [nil]
+        defer { for p in envp { if let p = p { free(p) } } }
+
+        var pid: pid_t = 0
+        _ = execPath.withCString { cPath in
+            argv.withUnsafeBufferPointer { aBuf in
+                envp.withUnsafeBufferPointer { eBuf in
+                    Darwin.posix_spawn(&pid, cPath, &actions, &attr, aBuf.baseAddress, eBuf.baseAddress)
+                }
+            }
+        }
+        if devNull >= 0 { Darwin.close(devNull) }
+    }
+
+    @objc func restartApp() {
+        let freshBundlePath = Bundle.main.bundlePath
+        let bundleURL = URL(fileURLWithPath: freshBundlePath, isDirectory: true)
         let cfg = NSWorkspace.OpenConfiguration()
         cfg.createsNewApplicationInstance = true
         cfg.arguments = ["--replace"]
         server?.stop()
-        NSWorkspace.shared.openApplication(at: bundleURL, configuration: cfg) { _, _ in
+
+        NSWorkspace.shared.openApplication(at: bundleURL, configuration: cfg) { _, launchErr in
+            if launchErr != nil {
+                Self.spawnDetachedDaemonExecutable(bundlePath: freshBundlePath)
+            }
             DispatchQueue.main.async {
                 NSApp.terminate(nil)
             }

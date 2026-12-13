@@ -135,7 +135,20 @@ extension ExecutionEngine {
             timeout: timeout
         )
         let elapsed = Int(Date().timeIntervalSince(started) * 1000)
-        recordAudit(AuditEntry(profileId: profile.id, tier: tier, allowed: res.exitCode == 0, durationMs: elapsed, summary: summary))
+        let isTimeout = res.exitCode == 124
+        let excerpt = res.exitCode == 0 ? nil : ProcessRunner.extractErrorExcerpt(stderr: res.stderr, stdout: res.stdout)
+        recordAudit(
+            AuditEntry(
+                profileId: profile.id,
+                tier: tier,
+                allowed: true,
+                durationMs: elapsed,
+                summary: summary,
+                exitCode: res.exitCode,
+                timedOut: isTimeout,
+                errorExcerpt: excerpt
+            )
+        )
         return res
     }
 

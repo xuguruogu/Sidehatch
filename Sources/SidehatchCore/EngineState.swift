@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 public enum WriteApprovalDecision: Sendable {
@@ -22,19 +23,25 @@ public final class ExecutionEngine: @unchecked Sendable {
     static let allowedGitReadSubcommands: Set<String> = ["fetch", "pull", "ls-remote"]
     static let allowedGitWriteSubcommands: Set<String> = ["push", "clone"]
     private static let maxInMemoryAudits = 300
+    private static let maxAuditLogBytes = 10 * 1024 * 1024
 
     public let policyStore: SealedPolicyStore
     public let layout: AirlockLayout
     public weak var approvalDelegate: ApprovalDelegate?
     public var onStateChanged: (@Sendable () -> Void)?
+    public var onReloadRequested: (@Sendable () -> Void)?
     public var cliBinaryPathForShims: String?
+    public var bundlePathForVerification: String?
 
     let stateLock = NSLock()
+    private let auditFileLock = NSLock()
+    private let approvalLock = NSLock()
     var policyData: PolicyStoreData
     var ephemeralProfiles: [CapabilityProfile] = []
     var _masterActive: Bool
     var _writeValve: WriteValveState
     var _activeRequestsCount: Int = 0
+    var _reloadScheduled: Bool = false
     var _recentAudits: [AuditEntry] = []
 
     public init(
@@ -62,6 +69,7 @@ public final class ExecutionEngine: @unchecked Sendable {
             self._writeValve = .locked
         }
 
+        Self.sanitizeAuditLogFileIfNeeded(at: layout.auditLogURL)
         self._recentAudits = Self.loadHistoricalAudits(from: layout.auditLogURL, limit: Self.maxInMemoryAudits)
         Self.hydratePreviouslyApprovedHintsIfNeeded(policyStore: policyStore, layout: layout)
     }
@@ -79,6 +87,37 @@ public final class ExecutionEngine: @unchecked Sendable {
                !resolved.isEmpty {
                 try? policyStore.setStringSecret(resolved, name: spec.secretName)
             }
+        }
+    }
+
+    /// Repairs torn JSONL lines caused by legacy unserialized writes while preserving all valid historical entries.
+    public static func sanitizeAuditLogFileIfNeeded(at url: URL) {
+        guard FileManager.default.fileExists(atPath: url.path),
+              let content = try? String(contentsOf: url, encoding: .utf8) else {
+            return
+        }
+        let rawLines = content.components(separatedBy: .newlines).filter { !$0.isEmpty }
+        guard !rawLines.isEmpty else { return }
+
+        let decoder = JSONDecoder()
+        var validLines: [String] = []
+        var foundCorrupt = false
+        for line in rawLines {
+            if let data = line.data(using: .utf8),
+               (try? decoder.decode(AuditEntry.self, from: data)) != nil {
+                validLines.append(line)
+            } else {
+                foundCorrupt = true
+            }
+        }
+        guard foundCorrupt else { return }
+
+        let repaired = validLines.isEmpty ? "" : (validLines.joined(separator: "\n") + "\n")
+        let tmp = url.deletingLastPathComponent().appendingPathComponent(".audit.jsonl.repair.\(ProcessInfo.processInfo.processIdentifier)")
+        if let data = repaired.data(using: .utf8) {
+            try? data.write(to: tmp, options: .atomic)
+            chmod(tmp.path, 0o600)
+            _ = Darwin.rename(tmp.path, url.path)
         }
     }
 
@@ -164,8 +203,12 @@ public final class ExecutionEngine: @unchecked Sendable {
     public func clearAudits() {
         stateLock.lock()
         _recentAudits.removeAll()
-        try? "".write(to: layout.auditLogURL, atomically: true, encoding: .utf8)
         stateLock.unlock()
+
+        auditFileLock.lock()
+        try? "".write(to: layout.auditLogURL, atomically: true, encoding: .utf8)
+        chmod(layout.auditLogURL.path, 0o600)
+        auditFileLock.unlock()
         onStateChanged?()
     }
 
@@ -215,7 +258,8 @@ public final class ExecutionEngine: @unchecked Sendable {
         onStateChanged?()
     }
 
-    func recordAudit(_ entry: AuditEntry) {
+    /// Appends a single JSONL line atomically under `auditFileLock` with `O_APPEND` and rotates at 10 MiB.
+    public func recordAudit(_ entry: AuditEntry) {
         stateLock.lock()
         _recentAudits.insert(entry, at: 0)
         if _recentAudits.count > Self.maxInMemoryAudits {
@@ -226,15 +270,33 @@ public final class ExecutionEngine: @unchecked Sendable {
         if let data = try? JSONEncoder().encode(entry),
            var line = String(data: data, encoding: .utf8) {
             line += "\n"
-            if let lineData = line.data(using: .utf8) {
-                if FileManager.default.fileExists(atPath: layout.auditLogURL.path),
-                   let fh = try? FileHandle(forWritingTo: layout.auditLogURL) {
-                    _ = try? fh.seekToEnd()
-                    try? fh.write(contentsOf: lineData)
-                    try? fh.close()
-                } else {
-                    try? lineData.write(to: layout.auditLogURL)
+            let utf8 = Array(line.utf8)
+            auditFileLock.lock()
+            defer { auditFileLock.unlock() }
+
+            let logPath = layout.auditLogURL.path
+            var st = stat()
+            if stat(logPath, &st) == 0 && Int(st.st_size) + utf8.count > Self.maxAuditLogBytes {
+                let rotated = layout.auditLogURL.deletingLastPathComponent().appendingPathComponent("audit.jsonl.1").path
+                _ = Darwin.rename(logPath, rotated)
+            }
+
+            let fd = Darwin.open(logPath, O_WRONLY | O_CREAT | O_APPEND, 0o600)
+            if fd >= 0 {
+                utf8.withUnsafeBytes { raw in
+                    guard let base = raw.baseAddress else { return }
+                    var offset = 0
+                    while offset < raw.count {
+                        let written = Darwin.write(fd, base.advanced(by: offset), raw.count - offset)
+                        if written < 0 {
+                            if errno == EINTR { continue }
+                            break
+                        }
+                        if written == 0 { break }
+                        offset += written
+                    }
                 }
+                Darwin.close(fd)
             }
         }
         onStateChanged?()
@@ -274,6 +336,9 @@ public final class ExecutionEngine: @unchecked Sendable {
                 return AirlockResponse(ok: false, exitCode: 2, stderr: "Sidehatch: missing proposal payload.\n")
             }
             return handleProposal(proposal)
+
+        case .reload:
+            return handleReload(request.reload ?? ReloadRequestPayload(), cwd: request.cwd)
 
         case .git, .http, .exec:
             break
@@ -320,6 +385,15 @@ public final class ExecutionEngine: @unchecked Sendable {
             return (true, nil)
         }
 
+        // Serialize interactive write prompts so concurrent agent requests never stack duplicate modal alerts,
+        // and clicking "Unlock Writes for 15m" in the first prompt automatically unblocks waiting requests.
+        approvalLock.lock()
+        defer { approvalLock.unlock() }
+
+        if writeValve.isUnlocked() {
+            return (true, nil)
+        }
+
         let snapshot = currentPolicySnapshot()
         if snapshot.promptOnLockedWrite, let delegate = approvalDelegate {
             let decision = delegate.requestWriteApproval(profile: profile, summary: summary, cwd: cwd)
@@ -335,6 +409,130 @@ public final class ExecutionEngine: @unchecked Sendable {
         }
 
         return (false, "Sidehatch Write Access is Locked (Read-Only). Unlock writes in the menu bar to run '\(summary)'.")
+    }
+
+    public static func verifyInstalledBundleIntegrity(bundlePath: String) -> String? {
+        let appURL = URL(fileURLWithPath: bundlePath, isDirectory: true)
+        let daemonBin = appURL.appendingPathComponent("Contents/MacOS/SidehatchApp").path
+        let cliBin = appURL.appendingPathComponent("Contents/MacOS/sidehatch").path
+
+        for binPath in [daemonBin, cliBin] {
+            if !FileManager.default.isExecutableFile(atPath: binPath) {
+                return "missing or non-executable binary: \(binPath)"
+            }
+            if let permErr = ProcessRunner.verifyOwnerAndPermissions(path: binPath) {
+                return permErr
+            }
+        }
+
+        let codesignBin = "/usr/bin/codesign"
+        if FileManager.default.isExecutableFile(atPath: codesignBin) {
+            let verifyRes = ProcessRunner.runSubprocess(
+                executable: codesignBin,
+                args: ["--verify", "--deep", "--strict", bundlePath],
+                cwd: nil,
+                env: ProcessRunner.buildHostEnvironment(envFiles: []),
+                timeout: 10
+            )
+            if verifyRes.exitCode != 0 {
+                let detail = verifyRes.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+                return "codesign verification failed for \(bundlePath): \(detail)"
+            }
+        }
+        return nil
+    }
+
+    private func handleReload(_ payload: ReloadRequestPayload, cwd: String?) -> AirlockResponse {
+        let started = Date()
+        let systemProfile = CapabilityProfile(
+            id: "system",
+            displayName: "Sidehatch Daemon",
+            enabled: true,
+            allowWrites: true,
+            kind: .proxiedExec,
+            allowedHosts: ["localhost"]
+        )
+        let summary = "sidehatch reload"
+        let writeAuth = authorizeWriteIfNeeded(tier: .write, profile: systemProfile, summary: summary, cwd: cwd)
+        if !writeAuth.ok {
+            recordAudit(AuditEntry(profileId: "system", tier: .write, allowed: false, durationMs: 0, summary: summary, reason: writeAuth.error))
+            return AirlockResponse(ok: false, exitCode: 2, stderr: "Sidehatch: \(writeAuth.error ?? "write locked")\n")
+        }
+
+        guard let reloadCallback = onReloadRequested else {
+            return AirlockResponse(ok: false, exitCode: 2, stderr: "Sidehatch reload handler is unavailable in this mode.\n")
+        }
+
+        if let bundlePath = bundlePathForVerification, !bundlePath.isEmpty {
+            if let verifyErr = Self.verifyInstalledBundleIntegrity(bundlePath: bundlePath) {
+                let elapsed = Int(Date().timeIntervalSince(started) * 1000)
+                recordAudit(
+                    AuditEntry(
+                        profileId: "system",
+                        tier: .write,
+                        allowed: true,
+                        durationMs: elapsed,
+                        summary: summary,
+                        exitCode: 2,
+                        errorExcerpt: verifyErr
+                    )
+                )
+                return AirlockResponse(ok: false, exitCode: 2, stderr: "Sidehatch reload aborted (bundle integrity check failed): \(verifyErr)\n")
+            }
+        }
+
+        if payload.waitForIdle {
+            let deadline = Date().addingTimeInterval(max(0.0, min(300.0, payload.graceSeconds)))
+            while activeRequestsCount > 0 && Date() < deadline {
+                Thread.sleep(forTimeInterval: 0.1)
+            }
+        }
+
+        let remaining = activeRequestsCount
+        if remaining > 0 && !payload.force {
+            let elapsed = Int(Date().timeIntervalSince(started) * 1000)
+            let msg = "Sidehatch reload deferred: \(remaining) request(s) still in flight after \(Int(payload.graceSeconds))s. Retry when idle or pass --force."
+            recordAudit(
+                AuditEntry(
+                    profileId: "system",
+                    tier: .write,
+                    allowed: true,
+                    durationMs: elapsed,
+                    summary: summary,
+                    exitCode: 75,
+                    errorExcerpt: msg
+                )
+            )
+            return AirlockResponse(ok: false, exitCode: 75, stderr: msg + "\n")
+        }
+
+        stateLock.lock()
+        let alreadyScheduled = _reloadScheduled
+        _reloadScheduled = true
+        stateLock.unlock()
+
+        let oldPID = ProcessInfo.processInfo.processIdentifier
+        let elapsed = Int(Date().timeIntervalSince(started) * 1000)
+        recordAudit(
+            AuditEntry(
+                profileId: "system",
+                tier: .write,
+                allowed: true,
+                durationMs: elapsed,
+                summary: "sidehatch reload (pid \(oldPID))",
+                exitCode: 0
+            )
+        )
+
+        if !alreadyScheduled {
+            // Delay 150ms so AirlockServer finishes writing the JSON response & signaling resp_<reqID>.fifo first.
+            DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + .milliseconds(150)) {
+                reloadCallback()
+            }
+        }
+
+        let out = "{\"status\":\"reloading\",\"oldPID\":\(oldPID)}\n"
+        return AirlockResponse(ok: true, exitCode: 0, stdout: out)
     }
 
     public func handleProposal(_ proposal: PolicyProposal) -> AirlockResponse {
@@ -354,7 +552,9 @@ public final class ExecutionEngine: @unchecked Sendable {
         }
 
         let existingSecrets = Set((try? policyStore.secretBackend.listAccounts(service: KeychainSecretBackend.secretsService)) ?? [])
+        approvalLock.lock()
         let decision = delegate.requestPolicyApproval(proposal: proposal, existingSecretNames: existingSecrets)
+        approvalLock.unlock()
         let elapsed = Int(Date().timeIntervalSince(started) * 1000)
         let ids = proposal.profiles.map(\.id).joined(separator: ",")
 
@@ -371,7 +571,7 @@ public final class ExecutionEngine: @unchecked Sendable {
             }
             stateLock.unlock()
             publishManifestAndNotify()
-            recordAudit(AuditEntry(profileId: ids, tier: .write, allowed: true, durationMs: elapsed, summary: "proposal (once): \(proposal.reason)"))
+            recordAudit(AuditEntry(profileId: ids, tier: .write, allowed: true, durationMs: elapsed, summary: "proposal (once): \(proposal.reason)", exitCode: 0))
             return AirlockResponse(ok: true, exitCode: 0, stdout: "{\"status\":\"approved_ephemeral\"}\n")
 
         case .approveReadOnly(let secrets):
@@ -386,7 +586,7 @@ public final class ExecutionEngine: @unchecked Sendable {
                         store.profiles.append(p)
                     }
                 }
-                recordAudit(AuditEntry(profileId: ids, tier: .write, allowed: true, durationMs: elapsed, summary: "proposal (read-only): \(proposal.reason)"))
+                recordAudit(AuditEntry(profileId: ids, tier: .write, allowed: true, durationMs: elapsed, summary: "proposal (read-only): \(proposal.reason)", exitCode: 0))
                 return AirlockResponse(ok: true, exitCode: 0, stdout: "{\"status\":\"approved_read_only\"}\n")
             } catch {
                 return AirlockResponse(ok: false, exitCode: 1, stderr: "Failed to save policy: \(error)\n")
@@ -403,7 +603,7 @@ public final class ExecutionEngine: @unchecked Sendable {
                         store.profiles.append(p)
                     }
                 }
-                recordAudit(AuditEntry(profileId: ids, tier: .write, allowed: true, durationMs: elapsed, summary: "proposal (saved): \(proposal.reason)"))
+                recordAudit(AuditEntry(profileId: ids, tier: .write, allowed: true, durationMs: elapsed, summary: "proposal (saved): \(proposal.reason)", exitCode: 0))
                 return AirlockResponse(ok: true, exitCode: 0, stdout: "{\"status\":\"approved\"}\n")
             } catch {
                 return AirlockResponse(ok: false, exitCode: 1, stderr: "Failed to save policy: \(error)\n")

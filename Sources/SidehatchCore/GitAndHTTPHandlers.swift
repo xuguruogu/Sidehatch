@@ -138,7 +138,19 @@ extension ExecutionEngine {
             timeout: timeout
         )
         let elapsed = Int(Date().timeIntervalSince(started) * 1000)
-        recordAudit(AuditEntry(profileId: matchedProfile.id, tier: tier, allowed: result.exitCode == 0, durationMs: elapsed, summary: summary))
+        let excerpt = result.exitCode == 0 ? nil : ProcessRunner.extractErrorExcerpt(stderr: result.stderr, stdout: result.stdout)
+        recordAudit(
+            AuditEntry(
+                profileId: matchedProfile.id,
+                tier: tier,
+                allowed: true,
+                durationMs: elapsed,
+                summary: summary,
+                exitCode: result.exitCode,
+                timedOut: result.exitCode == 124,
+                errorExcerpt: excerpt
+            )
+        )
         return result
     }
 
@@ -217,7 +229,20 @@ extension ExecutionEngine {
             timeout: timeout
         )
         let elapsed = Int(Date().timeIntervalSince(started) * 1000)
-        recordAudit(AuditEntry(profileId: profile.id, tier: tier, allowed: outcome.response.ok, durationMs: elapsed, summary: "\(summary) [\(outcome.statusCode)]"))
+        let exitCode: Int32 = outcome.response.ok ? 0 : max(1, outcome.response.exitCode)
+        let excerpt = outcome.response.ok ? nil : ProcessRunner.extractErrorExcerpt(stderr: outcome.response.stderr, stdout: outcome.response.stdout)
+        recordAudit(
+            AuditEntry(
+                profileId: profile.id,
+                tier: tier,
+                allowed: true,
+                durationMs: elapsed,
+                summary: "\(summary) [\(outcome.statusCode)]",
+                exitCode: exitCode,
+                timedOut: exitCode == 124,
+                errorExcerpt: excerpt
+            )
+        )
         return outcome.response
     }
 }

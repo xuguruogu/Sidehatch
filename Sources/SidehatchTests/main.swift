@@ -35,17 +35,26 @@ private final class BlockedHostBox: @unchecked Sendable {
 }
 
 final class MockApprovalDelegate: ApprovalDelegate, @unchecked Sendable {
+    private let lock = NSLock()
     var nextWriteDecision: WriteApprovalDecision = .deny
     var nextProposalDecision: ProposalApprovalDecision = .deny
+    var simulatedPromptDelaySeconds: Double = 0.0
     var writePromptsCount = 0
     var proposalPromptsCount = 0
 
     func requestWriteApproval(profile: CapabilityProfile, summary: String, cwd: String?) -> WriteApprovalDecision {
+        if simulatedPromptDelaySeconds > 0 {
+            Thread.sleep(forTimeInterval: simulatedPromptDelaySeconds)
+        }
+        lock.lock()
+        defer { lock.unlock() }
         writePromptsCount += 1
         return nextWriteDecision
     }
 
     func requestPolicyApproval(proposal: PolicyProposal, existingSecretNames: Set<String>) -> ProposalApprovalDecision {
+        lock.lock()
+        defer { lock.unlock() }
         proposalPromptsCount += 1
         return nextProposalDecision
     }
@@ -135,6 +144,9 @@ func testFIFOAirlockRoundTripWriteValveAndProposal() throws {
     let echoScript = scriptsDir.appendingPathComponent("tool_client.py")
     let scriptBody = """
     import os, sys
+    if len(sys.argv) > 1 and sys.argv[1] == "fail-compile":
+        sys.stderr.write("error: undefined symbol foo()\\n")
+        sys.exit(3)
     print("ARGS=" + ",".join(sys.argv[1:]))
     print("HAS_TOKEN=" + str(bool(os.environ.get("SERVICE_TOKEN"))))
     """
@@ -176,6 +188,26 @@ func testFIFOAirlockRoundTripWriteValveAndProposal() throws {
     check(readExec.stdout.contains("HAS_TOKEN=True"), "injected keychain secret")
     check(mockUI.writePromptsCount == 0, "read must not trigger write prompt")
 
+    // Orthogonal audit semantics: permitted command returning exit 3 must record allowed=true, exitCode=3, outcomeKind=.failed(3)
+    let failedExec = AirlockClient.send(
+        AirlockRequest(
+            kind: .exec,
+            cwd: tmpDir.path,
+            timeoutSeconds: 10,
+            exec: ExecRequestPayload(executable: "python3", args: [echoScript.path, "fail-compile"])
+        ),
+        layout: layout
+    )
+    check(!failedExec.ok && failedExec.exitCode == 3, "expected exit 3")
+    if let latestAudit = engine.recentAudits.first {
+        check(latestAudit.allowed == true, "permitted non-zero command must still have allowed == true")
+        check(latestAudit.exitCode == 3, "recorded exitCode == 3")
+        check(latestAudit.outcomeKind == .failed(3), "outcomeKind == .failed(3)")
+        check((latestAudit.errorExcerpt ?? "").contains("undefined symbol"), "captured stderr errorExcerpt")
+    } else {
+        check(false, "missing audit entry")
+    }
+
     mockUI.nextWriteDecision = .deny
     let deniedWrite = AirlockClient.send(
         AirlockRequest(
@@ -187,6 +219,7 @@ func testFIFOAirlockRoundTripWriteValveAndProposal() throws {
         layout: layout
     )
     check(!deniedWrite.ok && mockUI.writePromptsCount == 1, "locked write must prompt and deny")
+    check(engine.recentAudits.first?.outcomeKind == .blocked, "denied write must have outcomeKind == .blocked")
 
     mockUI.nextWriteDecision = .unlock15Minutes
     let approvedWrite = AirlockClient.send(
@@ -262,23 +295,19 @@ func testRuntimePreferencesAndAuditPersistAcrossRestart() throws {
         try engine1.updatePersistentPolicy { data in
             data.classicCaffeineClick = true
         }
-        // Trigger a paused request so an audit record is appended to audit.jsonl
         _ = engine1.handle(AirlockRequest(kind: .git, gitArgs: ["fetch", "origin"]))
         check(engine1.recentAudits.count == 1, "recorded 1 audit entry")
     }
 
-    // Simulate app restart with same SealedPolicyStore and AirlockLayout
     let engine2 = try ExecutionEngine(policyStore: store, layout: layout)
     check(engine2.masterActive == false, "restored masterActive == false")
     check(engine2.writeValve == .indefinite, "restored writeValve == .indefinite")
     check(engine2.currentPolicySnapshot().classicCaffeineClick == true, "restored classicCaffeineClick")
     check(engine2.recentAudits.count == 1, "restored historical audit log from audit.jsonl")
 
-    // Verify clearAudits() wipes both memory and disk
     engine2.clearAudits()
     check(engine2.recentAudits.isEmpty, "cleared in-memory audits")
 
-    // Verify rememberWriteModeAcrossRestarts == false forces Read-Only on restart
     try engine2.updatePersistentPolicy { data in
         data.rememberWriteModeAcrossRestarts = false
     }
@@ -292,7 +321,6 @@ func testHostVaultEncryptionAndSeamlessMigration() throws {
     let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("sidehatch-vault-\(UUID().uuidString)", isDirectory: true)
     defer { try? FileManager.default.removeItem(at: tmpDir) }
 
-    // 1. Verify AES-256-GCM encryption at rest (zero plaintext leakage on disk) and persistence
     let vault1 = HostVaultSecretBackend(directoryURL: tmpDir)
     let rawSecret = "super-sensitive-api-token-value-98765"
     try vault1.setSecret(Data(rawSecret.utf8), account: "demo_pat")
@@ -310,7 +338,6 @@ func testHostVaultEncryptionAndSeamlessMigration() throws {
     let deleted = try vault2.getSecret(account: "demo_pat")
     check(deleted == nil, "deleteSecret round-trip")
 
-    // 2. Verify one-time zero-popup migration from legacy policy file into HostVault, followed by strict HMAC tamper enforcement
     let migDir = FileManager.default.temporaryDirectory.appendingPathComponent("sidehatch-mig-\(UUID().uuidString)", isDirectory: true)
     defer { try? FileManager.default.removeItem(at: migDir) }
     let policyFile = migDir.appendingPathComponent("policies.sealed.json")
@@ -321,12 +348,10 @@ func testHostVaultEncryptionAndSeamlessMigration() throws {
         CapabilityProfile(id: "migrated-git", displayName: "Migrated Git", kind: .git, allowedHosts: ["github.com"])
     ]))
 
-    // Fresh HostVault in migDir has no seal key yet -> must migrate seamlessly without Keychain prompt
     let hostVaultStore = SealedPolicyStore(fileURL: policyFile)
     let migrated = try hostVaultStore.load()
     check(migrated.profiles.first?.id == "migrated-git", "migrated existing profiles seamlessly into HostVault")
 
-    // Now that HostVault seal key exists, any unauthorized disk edit MUST trigger tamperDetected
     var rawEnvelope = try JSONSerialization.jsonObject(with: Data(contentsOf: policyFile)) as! [String: String]
     let forged = try JSONEncoder().encode(PolicyStoreData(profiles: [
         CapabilityProfile(id: "forged-after-mig", displayName: "Forged", kind: .git, allowedHosts: ["bad.invalid"])
@@ -375,6 +400,236 @@ func testPlainHTTPProxyTargetPreservesTrailingSlashAndPercentEncoding() {
     print("[PASS] testPlainHTTPProxyTargetPreservesTrailingSlashAndPercentEncoding")
 }
 
+func testProcessGroupTimeoutKillsGrandchildrenWithoutPipeHang() throws {
+    let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("sidehatch-pgid-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+    let pidFile = tmpDir.appendingPathComponent("grandchild.pid")
+    let pyScript = tmpDir.appendingPathComponent("spawn_stubborn_tree.py")
+    let code = """
+    import os, signal, subprocess, sys, time
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    child = subprocess.Popen(
+        [sys.executable, "-c", "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)"],
+    )
+    open(sys.argv[1], "w").write(str(child.pid))
+    sys.stdout.write("READY\\n")
+    sys.stdout.flush()
+    time.sleep(60)
+    """
+    try code.write(to: pyScript, atomically: true, encoding: .utf8)
+
+    let pyBin = ProcessRunner.resolveSystemTool("python3")
+    let t0 = Date()
+    let res = ProcessRunner.runSubprocess(
+        executable: pyBin,
+        args: [pyScript.path, pidFile.path],
+        cwd: tmpDir.path,
+        env: ProcessRunner.buildHostEnvironment(envFiles: []),
+        timeout: 1.2
+    )
+    let elapsed = Date().timeIntervalSince(t0)
+
+    check(res.exitCode == 124, "expected timeout exitCode 124, got \(res.exitCode)")
+    check(elapsed < 6.0, "runSubprocess must not hang on open grandchild stdout pipe (elapsed=\(elapsed)s)")
+    check(res.stdout.contains("READY"), "captured stdout before timeout")
+
+    let rawPID = try String(contentsOf: pidFile, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)
+    if let gpid = Int32(rawPID), gpid > 1 {
+        Thread.sleep(forTimeInterval: 0.1)
+        let alive = (Darwin.kill(gpid, 0) == 0)
+        if alive { _ = Darwin.kill(gpid, SIGKILL) }
+        check(!alive, "grandchild process \(gpid) ignoring SIGTERM must be killed by process-group SIGKILL")
+    } else {
+        check(false, "grandchild PID was not recorded")
+    }
+
+    // Verify macOS `/usr/bin/python3` wrapper-spawned child gets full SIGTERM grace window to run cleanup trap
+    let trapSentinel = tmpDir.appendingPathComponent("sigterm_cleanup.done")
+    let trapScript = tmpDir.appendingPathComponent("sigterm_trap_test.py")
+    let trapCode = """
+    import signal, sys, time
+    def on_term(signum, frame):
+        time.sleep(0.25)
+        open(sys.argv[1], "w").write("CLEANED_UP\\n")
+        sys.exit(0)
+    signal.signal(signal.SIGTERM, on_term)
+    sys.stdout.write("TRAP_READY\\n")
+    sys.stdout.flush()
+    time.sleep(30)
+    """
+    try trapCode.write(to: trapScript, atomically: true, encoding: .utf8)
+    let trapRes = ProcessRunner.runSubprocess(
+        executable: pyBin,
+        args: [trapScript.path, trapSentinel.path],
+        cwd: tmpDir.path,
+        env: ProcessRunner.buildHostEnvironment(envFiles: []),
+        timeout: 1.0
+    )
+    check(trapRes.exitCode == 124, "expected timeout 124 for trap script")
+    check(FileManager.default.fileExists(atPath: trapSentinel.path), "wrapper-spawned Python SIGTERM cleanup trap must finish before SIGKILL")
+    print("[PASS] testProcessGroupTimeoutKillsGrandchildrenWithoutPipeHang")
+}
+
+func testConcurrentAtomicAuditAppendAndCorruptionSelfHeal() throws {
+    let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("sidehatch-audit-\(UUID().uuidString)", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+    let layout = AirlockLayout(baseDir: tmpDir)
+    try layout.ensureDirectories()
+    let store = SealedPolicyStore(fileURL: tmpDir.appendingPathComponent("sealed.json"), secretBackend: InMemorySecretBackend())
+
+    // 1. Seed audit.jsonl with 2 valid lines interspersed with 2 torn fragments (`"}` and `}`)
+    let e1 = try String(data: JSONEncoder().encode(AuditEntry(profileId: "p1", tier: .read, allowed: true, durationMs: 10, summary: "cmd 1", exitCode: 0)), encoding: .utf8)!
+    let e2 = try String(data: JSONEncoder().encode(AuditEntry(profileId: "p2", tier: .read, allowed: false, durationMs: 250, summary: "legacy fail")), encoding: .utf8)!
+    let corruptedSeed = "\(e1)\n\"}\n\(e2)\n}\n"
+    try corruptedSeed.write(to: layout.auditLogURL, atomically: true, encoding: .utf8)
+
+    let engine = try ExecutionEngine(policyStore: store, layout: layout)
+    check(engine.recentAudits.count == 2, "self-heal must preserve both valid historical lines")
+    check(engine.recentAudits.first?.outcomeKind == .failed(1), "legacy allowed=false without reason maps to .failed(1)")
+
+    // 2. Hammer recordAudit concurrently from 24 threads (480 total records)
+    let threads = 24
+    let perThread = 20
+    let group = DispatchGroup()
+    for t in 0..<threads {
+        group.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            for k in 0..<perThread {
+                engine.recordAudit(
+                    AuditEntry(
+                        profileId: "fkvsql-ci-docker",
+                        tier: .read,
+                        allowed: true,
+                        durationMs: t * 10 + k,
+                        summary: "ci_docker.py build --worktree /Users/tester/wt-\(t)-\(k) --mode debug",
+                        exitCode: (k % 5 == 0) ? 1 : 0,
+                        errorExcerpt: (k % 5 == 0) ? "ninja: build stopped" : nil
+                    )
+                )
+            }
+            group.leave()
+        }
+    }
+    group.wait()
+
+    let diskLines = try String(contentsOf: layout.auditLogURL, encoding: .utf8)
+        .components(separatedBy: .newlines)
+        .filter { !$0.isEmpty }
+    let expectedTotal = 2 + threads * perThread
+    check(diskLines.count == expectedTotal, "expected \(expectedTotal) lines on disk, got \(diskLines.count)")
+
+    let decoder = JSONDecoder()
+    for (idx, ln) in diskLines.enumerated() {
+        let decoded = try? decoder.decode(AuditEntry.self, from: Data(ln.utf8))
+        check(decoded != nil, "corrupted JSONL line at index \(idx): \(ln)")
+    }
+    print("[PASS] testConcurrentAtomicAuditAppendAndCorruptionSelfHeal")
+}
+
+func testSerializedWriteApprovalAndStaleIPCReaper() throws {
+    let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("sidehatch-conc-\(UUID().uuidString)", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+    let layout = AirlockLayout(baseDir: tmpDir)
+    let store = SealedPolicyStore(fileURL: tmpDir.appendingPathComponent("sealed.json"), secretBackend: InMemorySecretBackend())
+    let engine = try ExecutionEngine(policyStore: store, layout: layout)
+    let mockUI = MockApprovalDelegate()
+    mockUI.nextWriteDecision = .unlock15Minutes
+    mockUI.simulatedPromptDelaySeconds = 0.15
+    engine.approvalDelegate = mockUI
+
+    let scriptsDir = tmpDir.appendingPathComponent("scripts", isDirectory: true)
+    try FileManager.default.createDirectory(at: scriptsDir, withIntermediateDirectories: true)
+    let script = scriptsDir.appendingPathComponent("writer.py")
+    try "print('OK')\n".write(to: script, atomically: true, encoding: .utf8)
+    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: script.path)
+
+    try engine.updatePersistentPolicy { data in
+        data.profiles = [
+            CapabilityProfile(
+                id: "writer-prof",
+                displayName: "Writer",
+                kind: .proxiedExec,
+                allowedHosts: ["localhost"],
+                allowedDirectories: [scriptsDir.path],
+                writeKeywords: ["push"],
+                enforceChildSandbox: false
+            )
+        ]
+    }
+    engine.writeValve = .locked
+
+    let server = AirlockServer(layout: layout) { req in engine.handle(req) }
+    try server.start()
+    defer { server.stop() }
+
+    // 1. Fire 4 concurrent locked write requests -> must prompt ONLY ONCE and allow all 4!
+    let wg = DispatchGroup()
+    let lock = NSLock()
+    nonisolated(unsafe) var okCount = 0
+    for _ in 0..<4 {
+        wg.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            let r = AirlockClient.send(
+                AirlockRequest(
+                    kind: .exec,
+                    cwd: tmpDir.path,
+                    timeoutSeconds: 10,
+                    exec: ExecRequestPayload(executable: "python3", args: [script.path, "push"])
+                ),
+                layout: layout
+            )
+            if r.ok {
+                lock.lock()
+                okCount += 1
+                lock.unlock()
+            }
+            wg.leave()
+        }
+    }
+    wg.wait()
+    check(okCount == 4, "all 4 concurrent write requests should succeed after unlock15m (okCount=\(okCount))")
+    check(mockUI.writePromptsCount == 1, "concurrent writes must coalesce to 1 modal prompt, got \(mockUI.writePromptsCount)")
+
+    // 2. Verify stale IPC artifact reaper cleans dead-PID responses & FIFOs
+    let deadReqID = "1700000000000_999998_DEADCAFE01"
+    let leakedResp = layout.responsesDir.appendingPathComponent("\(deadReqID).json")
+    let leakedFIFO = layout.runDir.appendingPathComponent("resp_\(deadReqID).fifo")
+    try "{\"ok\":true,\"exitCode\":0,\"stdout\":\"\",\"stderr\":\"\"}".write(to: leakedResp, atomically: true, encoding: .utf8)
+    AirlockLayout.ensureFIFO(at: leakedFIFO.path)
+
+    let futureNow = Date().addingTimeInterval(45)
+    server.reapStaleIPCArtifacts(now: futureNow, deadClientGraceSeconds: 10)
+    check(!FileManager.default.fileExists(atPath: leakedResp.path), "reaped orphaned response file for dead client PID")
+    check(!FileManager.default.fileExists(atPath: leakedFIFO.path), "reaped orphaned response FIFO for dead client PID")
+
+    // 3. Verify reload safety gates (bundle verification + write gate + graceful callback)
+    nonisolated(unsafe) var reloadTriggered = false
+    let reloadSem = DispatchSemaphore(value: 0)
+    engine.onReloadRequested = {
+        reloadTriggered = true
+        reloadSem.signal()
+    }
+    engine.bundlePathForVerification = tmpDir.appendingPathComponent("Missing.app").path
+    let badBundleReload = AirlockClient.send(
+        AirlockRequest(kind: .reload, timeoutSeconds: 5, reload: ReloadRequestPayload(waitForIdle: false)),
+        layout: layout
+    )
+    check(!badBundleReload.ok && !reloadTriggered, "reload must abort if bundle integrity check fails")
+
+    engine.bundlePathForVerification = nil
+    let okReload = AirlockClient.send(
+        AirlockRequest(kind: .reload, timeoutSeconds: 5, reload: ReloadRequestPayload(waitForIdle: true, graceSeconds: 1.0)),
+        layout: layout
+    )
+    check(okReload.ok && okReload.stdout.contains("\"reloading\""), "reload must return clean acknowledgement before restart")
+    check(reloadSem.wait(timeout: .now() + .seconds(2)) == .success && reloadTriggered, "onReloadRequested fired after response flush")
+    print("[PASS] testSerializedWriteApprovalAndStaleIPCReaper")
+}
+
 do {
     testHostMatcherAndGitURLParsing()
     testGitFlagAllowlist()
@@ -385,7 +640,10 @@ do {
     try testHostVaultEncryptionAndSeamlessMigration()
     testTCCSafeWorkspacePathNormalization()
     testPlainHTTPProxyTargetPreservesTrailingSlashAndPercentEncoding()
-    print("ALL 9 SIDEHATCH TEST SUITES PASSED")
+    try testProcessGroupTimeoutKillsGrandchildrenWithoutPipeHang()
+    try testConcurrentAtomicAuditAppendAndCorruptionSelfHeal()
+    try testSerializedWriteApprovalAndStaleIPCReaper()
+    print("ALL 12 SIDEHATCH TEST SUITES PASSED")
 } catch {
     fputs("FAIL: uncaught error: \(error)\n", stderr)
     exit(1)

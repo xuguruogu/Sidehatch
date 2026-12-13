@@ -2,7 +2,7 @@
 
 **A Caffeine-style macOS menu-bar capability airlock for isolated AI coding agents.**
 
-Modern macOS AI agents (Gemini Desktop, Codex CLI, Claude, Cursor) run local commands inside restricted OS environments where outbound networking is turned off. Developers are typically forced into an all-or-nothing choice: approve repetitive network dialogs on every `git push`, API query, or CI status poll, or turn off network isolation altogether.
+Modern macOS AI agents (Gemini Desktop, Codex CLI, Claude, Cursor) run local commands inside restricted OS sandboxes where outbound networking, `/Applications/*`, and `AF_UNIX` sockets (such as `docker.sock`) are blocked. Developers are typically forced into an all-or-nothing choice: approve repetitive network dialogs on every `git push`, API query, or CI status poll, or turn off network isolation altogether.
 
 **Sidehatch** keeps your AI agent's network isolation intact while punching narrow, domain-pinned, human-auditable capability holes across a **zero-socket POSIX FIFO airlock** — controlled live from your macOS menu bar.
 
@@ -12,13 +12,19 @@ Modern macOS AI agents (Gemini Desktop, Codex CLI, Claude, Cursor) run local com
   - Lives quietly in the macOS status bar with no Dock clutter and a bespoke geometric **Sidehatch Porthole Aperture** icon (`->` Read-Only, `<->` Read + Write, dimmed diagonal bar when Paused).
   - **Right-click** opens the native **Preferences** window (`⌘,`); **Option-click (`⌥` + Click)** toggles `Active` vs. `Paused` (or switch to Classic Caffeine click mode where Left-click toggles On/Off and Right-click opens the menu).
   - **Persistent Runtime & Write Access Modes**: Remembers your chosen Write Access state (`Read-Only`, `15 Minutes`, `1 Hour`, or `Allow Writes Indefinitely`) and `Active`/`Paused` state across app restarts and macOS reboots.
-- **Native Visual Audit Log (`⌘L`)**: Searchable, filterable macOS audit viewer (`All` / `Allowed` / `Blocked` / `Writes`) with per-request latency, profile attribution, full command/endpoint details, and persistent history across restarts.
-- **Zero-Socket Airlock IPC (`0%` Idle CPU)**: Uses `DispatchSource` (`kqueue`) over POSIX `mkfifo` and atomic file envelopes under `$HOME/.agents/sidehatch/airlock` (`0700`), working inside strict offline environments where sockets are unavailable.
+- **Native Visual Audit Log (`⌘L`) & Atomic Crash-Safe JSONL**:
+  - Searchable, filterable macOS audit viewer (`All` / `OK` / `Failed` / `Blocked` / `Writes`) that distinguishes **policy blocks** (`allowed: false`) from **allowed commands returning non-zero exit codes or timeouts** (`allowed: true`, `exitCode`, `timedOut`, `errorExcerpt`).
+  - Concurrent worker threads append via serialized `O_APPEND` writes with automatic `10 MiB` log rotation and startup JSONL self-healing.
+- **Zero-Socket Airlock IPC (`0%` Idle CPU) & Orphan Reaper**:
+  - Uses `DispatchSource` (`kqueue`) over POSIX `mkfifo` and atomic file envelopes under `$HOME/.agents/sidehatch/airlock` (`0700`), working inside strict offline sandboxes where sockets are unavailable.
+  - Automatically reaps stale response files and per-request FIFOs left behind if an agent client process is cancelled mid-flight (`ESRCH`), and coalesces concurrent locked-write prompts into a single modal dialog.
 - **Three Zero-Glue Integration Modes**:
-  1. **`git` Domain Gateway**: Pin allowed Git hosts (e.g., `github.com` or your enterprise Git server). Reuses host SSH keys and `ssh-agent`, enforces an explicit safe Git flag allowlist, and separates `read` (`fetch`, `pull`, `ls-remote`) from `write` (`push`, `clone`, `submodule update`).
+  1. **`git` Domain Gateway & Shared Common-Dir Relay**: Pin allowed Git hosts (e.g., `github.com` or enterprise Git servers). Reuses host SSH keys and `ssh-agent`, enforces an explicit safe Git flag allowlist, separates `read` (`fetch`, `pull`, `ls-remote`) from `write` (`push`, `clone`, `submodule update`), and shares a single `flock`-serialized bare relay per `--git-common-dir` across all linked Git worktrees (`sidehatch gc` reclaims idle relays).
   2. **`http` Secret-Blind Gateway**: Pin allowed HTTPS domains and store API credentials in Sidehatch's **AES-256-GCM Host Vault** (isolated under `Application Support/Sidehatch` with `0700`/`0600` permissions — zero repetitive macOS Keychain `cdhash` popups across ad-hoc rebuilds, and declining spurious TLS client-certificate prompts). Sidehatch injects auth headers (`Bearer` or custom header templates) on the host side and strips them on cross-host redirects so isolated processes never see plaintext credentials.
-  3. **`proxied-exec` Domain-Fenced Runner**: Run existing unmodified multi-script Skills or CLIs (`python3`, `gh`, etc.) on the host with Vault secrets injected in memory and outbound traffic routed through an ephemeral loopback `CONNECT` proxy that blocks any domain outside `allowedHosts`.
-- **Transparent `PATH` Shims (Zero Code or Skill Edits)**: Sourcing `$HOME/.agents/sidehatch/env.sh` prepends lightweight native Mach-O shims (`git`, `python3`, and registered CLIs). Local `git status`/`diff`/`commit` and ordinary Python scripts run natively inside the workspace; remote Git commands and registered Skill directories transparently cross the FIFO airlock.
+  3. **`proxied-exec` Domain-Fenced Runner & Process-Group Lifecycle**: Run existing unmodified multi-script Skills or CLIs (`python3`, `gh`, Docker runners, etc.) inside dedicated POSIX process groups (`POSIX_SPAWN_SETPGROUP`) with Vault secrets injected in memory, outbound traffic fenced through an ephemeral loopback `CONNECT` proxy, process-group `SIGTERM` -> grace window -> `SIGKILL` timeout reaping, and bounded pipe drain so leaked background grandchildren never wedge worker threads.
+- **Autonomous Agent Self-Update (`sidehatch self-update` & `sidehatch reload`)**:
+  - After modifying Sidehatch's source code inside an offline sandbox (where macOS Seatbelt blocks `/usr/bin/open` LaunchServices calls), an AI agent can run `sidehatch self-update --repo /path/to/Sidehatch`.
+  - Runs the unit test suite (`make test`), builds/signs/installs `Sidehatch.app` and CLI shims (`make install`), verifies bundle ownership/permissions and `codesign --verify --deep --strict`, drains in-flight requests, hot-reloads the running menu-bar daemon over the FIFO airlock (gated by the Write Access Valve), and verifies `newPID != oldPID` via live `ping`.
 - **Tamper-Proof Policy Seal & Agent-Proposed Onboarding**:
   - Active policies and persisted preferences are sealed with a 256-bit **HMAC-SHA256 key stored in Sidehatch's Host Vault**, preventing unauthorized edits to policy files on disk.
   - Agents can call `sidehatch policy propose --reason "..." --file proposal.json` to open a native macOS visual approval dialog (with an inline secure field to save required secrets directly into the encrypted Host Vault) and resume execution in the same turn upon approval.
@@ -36,7 +42,7 @@ make app
 make install
 ```
 
-`make install` compiles native Release binaries (`SidehatchApp` and `sidehatch`), generates `AppIcon.icns`, bundles and ad-hoc signs `Sidehatch.app`, and installs the CLI client to `$HOME/.agents/sidehatch/bin/sidehatch`.
+`make install` compiles native Release binaries (`SidehatchApp` and `sidehatch`), generates `AppIcon.icns`, bundles and ad-hoc signs `~/Applications/Sidehatch.app`, and installs the CLI client to `$HOME/.agents/sidehatch/bin/sidehatch`.
 
 ## Usage
 
@@ -51,12 +57,17 @@ git push -u origin feat/my-change
 python3 "$HOME/.agents/skills/my-ci-skill/scripts/poll_ci.py" --build 123
 ```
 
-### 2. Direct CLI Mode
+### 2. Direct CLI & Autonomous Self-Update Mode
 
 ```bash
 sidehatch status
 sidehatch http github-api GET /repos/org/project/pulls
 sidehatch policy propose --reason "Enable GitHub Git & REST access" --file examples/profiles/github-and-ci.json
+
+# Autonomous build + test + install + graceful menu-bar daemon hot-reload from an offline sandbox
+sidehatch self-update --repo "$HOME/Documents/cpp/Sidehatch"
+sidehatch reload --wait-idle 30
+sidehatch gc
 ```
 
 ## License

@@ -281,7 +281,7 @@ public struct PublicManifest: Codable, Equatable, Sendable {
     public var profiles: [PublicProfileSummary]
 
     public init(
-        version: Int = 2,
+        version: Int = 3,
         updatedAt: TimeInterval = Date().timeIntervalSince1970,
         daemonPID: Int32,
         masterActive: Bool,
@@ -310,6 +310,19 @@ public enum AirlockRequestKind: String, Codable, Sendable {
     case http
     case exec
     case propose
+    case reload
+}
+
+public struct ReloadRequestPayload: Codable, Equatable, Sendable {
+    public var waitForIdle: Bool
+    public var graceSeconds: Double
+    public var force: Bool
+
+    public init(waitForIdle: Bool = true, graceSeconds: Double = 30.0, force: Bool = false) {
+        self.waitForIdle = waitForIdle
+        self.graceSeconds = graceSeconds
+        self.force = force
+    }
 }
 
 public struct HTTPRequestPayload: Codable, Equatable, Sendable {
@@ -357,6 +370,7 @@ public struct AirlockRequest: Codable, Equatable, Sendable {
     public var http: HTTPRequestPayload?
     public var exec: ExecRequestPayload?
     public var proposal: PolicyProposal?
+    public var reload: ReloadRequestPayload?
 
     public init(
         kind: AirlockRequestKind,
@@ -365,7 +379,8 @@ public struct AirlockRequest: Codable, Equatable, Sendable {
         gitArgs: [String]? = nil,
         http: HTTPRequestPayload? = nil,
         exec: ExecRequestPayload? = nil,
-        proposal: PolicyProposal? = nil
+        proposal: PolicyProposal? = nil,
+        reload: ReloadRequestPayload? = nil
     ) {
         self.kind = kind
         self.cwd = cwd
@@ -374,6 +389,7 @@ public struct AirlockRequest: Codable, Equatable, Sendable {
         self.http = http
         self.exec = exec
         self.proposal = proposal
+        self.reload = reload
     }
 }
 
@@ -391,15 +407,26 @@ public struct AirlockResponse: Codable, Equatable, Sendable {
     }
 }
 
+public enum AuditOutcomeKind: Equatable, Sendable {
+    case succeeded
+    case failed(Int32)
+    case timedOut
+    case blocked
+}
+
 public struct AuditEntry: Codable, Equatable, Sendable, Identifiable {
     public var id: UUID
     public var timestamp: Date
     public var profileId: String
     public var tier: AccessTier
+    /// True when Sidehatch policy permitted the request to execute; false when blocked by policy, write valve, pause, or domain fence.
     public var allowed: Bool
     public var durationMs: Int
     public var summary: String
     public var reason: String?
+    public var exitCode: Int32?
+    public var timedOut: Bool
+    public var errorExcerpt: String?
 
     public init(
         id: UUID = UUID(),
@@ -409,7 +436,10 @@ public struct AuditEntry: Codable, Equatable, Sendable, Identifiable {
         allowed: Bool,
         durationMs: Int,
         summary: String,
-        reason: String? = nil
+        reason: String? = nil,
+        exitCode: Int32? = nil,
+        timedOut: Bool = false,
+        errorExcerpt: String? = nil
     ) {
         self.id = id
         self.timestamp = timestamp
@@ -419,10 +449,30 @@ public struct AuditEntry: Codable, Equatable, Sendable, Identifiable {
         self.durationMs = durationMs
         self.summary = summary
         self.reason = reason
+        self.exitCode = exitCode
+        self.timedOut = timedOut
+        self.errorExcerpt = errorExcerpt
+    }
+
+    public var outcomeKind: AuditOutcomeKind {
+        if !allowed {
+            // Backward compatibility for v0.1 entries where non-zero process exits had `allowed == false` and `reason == nil`
+            if exitCode == nil && reason == nil && durationMs > 0 {
+                return .failed(1)
+            }
+            return .blocked
+        }
+        if timedOut || exitCode == 124 {
+            return .timedOut
+        }
+        if let code = exitCode, code != 0 {
+            return .failed(code)
+        }
+        return .succeeded
     }
 
     enum CodingKeys: String, CodingKey {
-        case id, timestamp, profileId, tier, allowed, durationMs, summary, reason
+        case id, timestamp, profileId, tier, allowed, durationMs, summary, reason, exitCode, timedOut, errorExcerpt
     }
 
     public init(from decoder: Decoder) throws {
@@ -435,5 +485,8 @@ public struct AuditEntry: Codable, Equatable, Sendable, Identifiable {
         self.durationMs = try c.decode(Int.self, forKey: .durationMs)
         self.summary = try c.decode(String.self, forKey: .summary)
         self.reason = try c.decodeIfPresent(String.self, forKey: .reason)
+        self.exitCode = try c.decodeIfPresent(Int32.self, forKey: .exitCode)
+        self.timedOut = try c.decodeIfPresent(Bool.self, forKey: .timedOut) ?? false
+        self.errorExcerpt = try c.decodeIfPresent(String.self, forKey: .errorExcerpt)
     }
 }

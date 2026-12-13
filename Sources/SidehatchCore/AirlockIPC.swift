@@ -75,6 +75,7 @@ public final class AirlockServer: @unchecked Sendable {
     private var fifoFD: Int32 = -1
     private var readSource: DispatchSourceRead?
     private var sweepTimer: DispatchSourceTimer?
+    private var sweepTickCount: Int = 0
     private var running = false
 
     public init(layout: AirlockLayout = AirlockLayout(), handler: @escaping @Sendable (AirlockRequest) -> AirlockResponse) {
@@ -89,6 +90,7 @@ public final class AirlockServer: @unchecked Sendable {
     public func start() throws {
         try layout.ensureDirectories()
         cleanupOrphanedInflight()
+        reapStaleIPCArtifacts()
 
         let fd = Darwin.open(layout.notifyFIFO.path, O_RDWR | O_NONBLOCK)
         guard fd >= 0 else {
@@ -110,7 +112,12 @@ public final class AirlockServer: @unchecked Sendable {
         let timer = DispatchSource.makeTimerSource(queue: controlQueue)
         timer.schedule(deadline: .now() + .milliseconds(250), repeating: .milliseconds(1500))
         timer.setEventHandler { [weak self] in
-            self?.claimPendingRequests()
+            guard let self = self else { return }
+            self.claimPendingRequests()
+            self.sweepTickCount += 1
+            if self.sweepTickCount % 20 == 0 {
+                self.reapStaleIPCArtifacts()
+            }
         }
         timer.resume()
         self.sweepTimer = timer
@@ -146,6 +153,68 @@ public final class AirlockServer: @unchecked Sendable {
                 response: AirlockResponse(ok: false, exitCode: 1, stderr: "Sidehatch restarted while request was in flight.\n")
             )
             try? FileManager.default.removeItem(at: url)
+        }
+    }
+
+    /// Reaps orphaned `responses/<reqID>.json` and `run/resp_<reqID>.fifo` left behind when a client CLI
+    /// was terminated externally (e.g. `SIGKILL` by an agent sandbox runner) or timed out before completion.
+    public func reapStaleIPCArtifacts(
+        now: Date = Date(),
+        deadClientGraceSeconds: TimeInterval = 20.0,
+        maxResponseAgeSeconds: TimeInterval = 600.0,
+        maxFIFOAgeSeconds: TimeInterval = 2100.0
+    ) {
+        let fm = FileManager.default
+
+        func extractClientPID(from reqID: String) -> pid_t? {
+            let parts = reqID.split(separator: "_")
+            guard parts.count >= 3, let raw = Int32(parts[1]), raw > 1 else { return nil }
+            return raw
+        }
+
+        func isProcessDead(_ pid: pid_t) -> Bool {
+            if Darwin.kill(pid, 0) == 0 { return false }
+            return errno == ESRCH
+        }
+
+        if let respEntries = try? fm.contentsOfDirectory(at: layout.responsesDir, includingPropertiesForKeys: [.contentModificationDateKey]) {
+            for url in respEntries {
+                let name = url.lastPathComponent
+                let attrs = try? fm.attributesOfItem(atPath: url.path)
+                let mtime = (attrs?[.modificationDate] as? Date) ?? Date.distantPast
+                let age = now.timeIntervalSince(mtime)
+                let baseID = name.hasPrefix(".")
+                    ? String(name.dropFirst()).replacingOccurrences(of: ".json.tmp", with: "")
+                    : url.deletingPathExtension().lastPathComponent
+                let clientDead = extractClientPID(from: baseID).map(isProcessDead) ?? false
+
+                if age >= maxResponseAgeSeconds || (clientDead && age >= deadClientGraceSeconds) {
+                    try? fm.removeItem(at: url)
+                }
+            }
+        }
+
+        if let runEntries = try? fm.contentsOfDirectory(at: layout.runDir, includingPropertiesForKeys: [.contentModificationDateKey]) {
+            for url in runEntries {
+                let name = url.lastPathComponent
+                guard name.hasPrefix("resp_") && name.hasSuffix(".fifo") else { continue }
+                let reqID = String(name.dropFirst("resp_".count).dropLast(".fifo".count))
+                let inflightExists = fm.fileExists(atPath: layout.inflightDir.appendingPathComponent("\(reqID).json").path)
+                if inflightExists { continue }
+
+                var st = stat()
+                let age: TimeInterval
+                if lstat(url.path, &st) == 0 {
+                    let modDate = Date(timeIntervalSince1970: TimeInterval(st.st_mtimespec.tv_sec))
+                    age = now.timeIntervalSince(modDate)
+                } else {
+                    age = maxFIFOAgeSeconds
+                }
+                let clientDead = extractClientPID(from: reqID).map(isProcessDead) ?? false
+                if age >= maxFIFOAgeSeconds || (clientDead && age >= deadClientGraceSeconds) {
+                    unlink(url.path)
+                }
+            }
         }
     }
 
