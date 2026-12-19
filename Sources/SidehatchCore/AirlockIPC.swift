@@ -75,9 +75,10 @@ public final class AirlockServer: @unchecked Sendable {
     private let controlQueue = DispatchQueue(label: "dev.sidehatch.airlock.control")
     private let workerQueue = DispatchQueue(label: "dev.sidehatch.airlock.workers", qos: .userInitiated, attributes: .concurrent)
     private var fifoFD: Int32 = -1
+    private var reqDirFD: Int32 = -1
     private var readSource: DispatchSourceRead?
+    private var dirSource: DispatchSourceFileSystemObject?
     private var sweepTimer: DispatchSourceTimer?
-    private var sweepTickCount: Int = 0
     private var running = false
 
     public convenience init(layout: AirlockLayout = AirlockLayout(), handler: @escaping @Sendable (AirlockRequest) -> AirlockResponse) {
@@ -115,15 +116,25 @@ public final class AirlockServer: @unchecked Sendable {
         source.resume()
         self.readSource = source
 
+        // Kernel EVFILT_VNODE directory watcher catches atomic request renames immediately even if a FIFO nudge races
+        let dfd = Darwin.open(layout.requestsDir.path, O_EVTONLY)
+        if dfd >= 0 {
+            self.reqDirFD = dfd
+            let dsrc = DispatchSource.makeFileSystemObjectSource(fileDescriptor: dfd, eventMask: [.write, .extend], queue: controlQueue)
+            dsrc.setEventHandler { [weak self] in
+                self?.claimPendingRequests()
+            }
+            dsrc.resume()
+            self.dirSource = dsrc
+        }
+
+        // Low-frequency coalesced housekeeping sweep (30s + 5s leeway instead of 1.5s polling) for App Nap efficiency
         let timer = DispatchSource.makeTimerSource(queue: controlQueue)
-        timer.schedule(deadline: .now() + .milliseconds(250), repeating: .milliseconds(1500))
+        timer.schedule(deadline: .now() + .seconds(30), repeating: .seconds(30), leeway: .seconds(5))
         timer.setEventHandler { [weak self] in
             guard let self = self else { return }
             self.claimPendingRequests()
-            self.sweepTickCount += 1
-            if self.sweepTickCount % 20 == 0 {
-                self.reapStaleIPCArtifacts()
-            }
+            self.reapStaleIPCArtifacts()
         }
         timer.resume()
         self.sweepTimer = timer
@@ -139,8 +150,14 @@ public final class AirlockServer: @unchecked Sendable {
             running = false
             sweepTimer?.cancel()
             sweepTimer = nil
+            dirSource?.cancel()
+            dirSource = nil
             readSource?.cancel()
             readSource = nil
+            if reqDirFD >= 0 {
+                Darwin.close(reqDirFD)
+                reqDirFD = -1
+            }
             if fifoFD >= 0 {
                 Darwin.close(fifoFD)
                 fifoFD = -1
@@ -440,7 +457,9 @@ public enum AirlockClient {
                 )
             }
 
-            let waitMs: Int32 = claimed ? 250 : 120
+            // Both live stream chunks (`0x32`) and final responses (`0x31`) nudge `resp_<reqID>.fifo` directly,
+            // so once claimed we can sleep in `poll()` for seconds at a time with 0ms wake latency on actual events.
+            let waitMs: Int32 = !claimed ? 120 : (fifoFD >= 0 ? (onLiveOutput != nil ? 1500 : 5000) : 400)
             if fifoFD >= 0 {
                 var pfd = pollfd(fd: fifoFD, events: Int16(POLLIN), revents: 0)
                 let ready = Darwin.poll(&pfd, 1, waitMs)

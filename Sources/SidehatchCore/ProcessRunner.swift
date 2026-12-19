@@ -6,6 +6,161 @@ public enum ProcessRunner {
     private static let maxOutputCharacters = 4 * 1024 * 1024
     private static let maxOutputBytes = 12 * 1024 * 1024
 
+    private static let longRunningDockerSubcommands: Set<String> = [
+        "build", "test", "pull", "up", "verify", "debug", "migrate-ccache", "tune-vm"
+    ]
+
+    private static func extractExplicitTimeoutFlag(_ names: Set<String>, in args: [String]) -> Double? {
+        var found: Double?
+        var idx = 0
+        while idx < args.count {
+            let tok = args[idx]
+            if names.contains(tok), idx + 1 < args.count, let v = Double(args[idx + 1]), v > 0 {
+                found = v
+                idx += 2
+                continue
+            }
+            if let eq = tok.firstIndex(of: "=") {
+                let flag = String(tok[..<eq])
+                let rawVal = String(tok[tok.index(after: eq)...])
+                if names.contains(flag), let v = Double(rawVal), v > 0 {
+                    found = v
+                }
+            }
+            idx += 1
+        }
+        return found
+    }
+
+    /// Infers generous outer-loop execution timeouts (up to `7200s`) for long-blocking build, release,
+    /// CI, profiling, and bare-metal handoff watchers so transparent `python3` shim invocations never
+    /// prematurely abort at `300s` and force callers into frequent external polling loops.
+    public static func inferDefaultExecTimeout(scriptOrExecPath: String, args: [String]) -> Double {
+        let joined = ([scriptOrExecPath] + args).joined(separator: " ")
+        let explicitWaitTimeout = extractExplicitTimeoutFlag(["--wait-timeout", "--timeout-seconds"], in: args)
+        let explicitGenericTimeout = extractExplicitTimeoutFlag(["--timeout"], in: args)
+
+        func clamp(_ seconds: Double) -> Double {
+            min(maxAllowedTimeoutSeconds, max(60.0, seconds))
+        }
+
+        // 1. Bare-metal Linux DevCloud fleet & tmux/agy handoff watchers (`--timeout` on build-test/fanout is per-CTest timeout!)
+        if scriptOrExecPath.hasSuffix("/devcloud_fleet.py") || args.contains(where: { $0.hasSuffix("devcloud_fleet.py") }) {
+            let waitSubcmds: Set<String> = ["handoff-wait", "bg-wait"]
+            if args.contains(where: { waitSubcmds.contains($0) }) || args.contains("--wait") {
+                if let explicit = explicitWaitTimeout ?? explicitGenericTimeout {
+                    return clamp(max(1800.0, explicit + 120.0))
+                }
+                return 7200.0
+            }
+            let heavyFleetSubcmds: Set<String> = ["build-test", "fanout", "exec", "handoff"]
+            if args.contains(where: { heavyFleetSubcmds.contains($0) }) {
+                if let explicit = explicitWaitTimeout {
+                    return clamp(max(3600.0, explicit + 120.0))
+                }
+                return 7200.0
+            }
+            return 300.0
+        }
+
+        // 2. BK-CI quiet long poller
+        if scriptOrExecPath.hasSuffix("/poll_ci.py") || args.contains(where: { $0.hasSuffix("poll_ci.py") }) {
+            if let inner = explicitWaitTimeout ?? explicitGenericTimeout {
+                return clamp(max(720.0, inner + 120.0))
+            }
+            for (idx, tok) in args.enumerated() {
+                if (tok == "--preset" && idx + 1 < args.count && args[idx + 1] == "fkvsql")
+                    || tok == "--preset=fkvsql" {
+                    return 2100.0
+                }
+            }
+            return 1500.0
+        }
+
+        // 3. Gongfeng MR long-wait / auto-land watcher
+        if scriptOrExecPath.hasSuffix("/gongfeng.py") || args.contains(where: { $0.hasSuffix("gongfeng.py") }) {
+            if args.contains("mr-wait") || args.contains("--wait") {
+                if let inner = explicitWaitTimeout ?? explicitGenericTimeout {
+                    return clamp(max(1800.0, inner + 120.0))
+                }
+                return 3600.0
+            }
+            return 300.0
+        }
+
+        // 4. P6N dual-track release & FKVSQL 4-stage cluster rollout watchers
+        if scriptOrExecPath.hasSuffix("/p6n_ops.py")
+            || scriptOrExecPath.hasSuffix("/fkvsql_cluster_ops.py")
+            || args.contains(where: { $0.hasSuffix("p6n_ops.py") || $0.hasSuffix("fkvsql_cluster_ops.py") }) {
+            let longP6NSubcmds: Set<String> = ["wait", "poll-bin", "poll-cntr", "cntr-rollout", "bin-rollout", "rollout-stage"]
+            if args.contains(where: { longP6NSubcmds.contains($0) }) || args.contains("--poll") || args.contains("--wait") {
+                if let inner = explicitWaitTimeout ?? explicitGenericTimeout {
+                    return clamp(max(1800.0, inner + 120.0))
+                }
+                return 3600.0
+            }
+            return 300.0
+        }
+
+        // 5. PatchBuild remote UniBuild & multi-build quiet watcher
+        if joined.contains("pb_local.py") || joined.contains("pb_remote.py") {
+            if args.contains("wait-build") || args.contains("dual-build") {
+                if let inner = explicitWaitTimeout ?? explicitGenericTimeout {
+                    return clamp(max(3600.0, inner + 120.0))
+                }
+                return 7200.0
+            }
+            if let inner = explicitWaitTimeout ?? explicitGenericTimeout {
+                return clamp(max(3600.0, inner + 120.0))
+            }
+            return 3600.0
+        }
+
+        // 6. WeProfile online sampling + WePass approval watcher
+        if scriptOrExecPath.hasSuffix("/perf_ops.py") || args.contains(where: { $0.hasSuffix("perf_ops.py") }) {
+            if args.contains("wait") || args.contains("--wait") {
+                if let inner = explicitWaitTimeout ?? explicitGenericTimeout {
+                    return clamp(max(900.0, inner + 120.0))
+                }
+                return 1800.0
+            }
+            return 300.0
+        }
+
+        // 7. CI Docker & Cort-Sim orchestrators
+        if scriptOrExecPath.hasSuffix("/ci_docker.py") || args.contains(where: { $0.hasSuffix("ci_docker.py") }) {
+            if args.contains(where: { longRunningDockerSubcommands.contains($0) }) {
+                return 3600.0
+            }
+            return 300.0
+        }
+        if scriptOrExecPath.hasSuffix("/sim_ops.py") || args.contains(where: { $0.hasSuffix("sim_ops.py") }) {
+            return 3600.0
+        }
+
+        // 8. FKVSQL Web build & OA Pages atomic publish
+        if scriptOrExecPath.hasSuffix("/web_ops.py") || args.contains(where: { $0.hasSuffix("web_ops.py") }) {
+            if args.contains("build") || args.contains("publish") {
+                return 900.0
+            }
+        }
+
+        // 9. Generic `--wait` / `--poll` / explicit long timeout flags on any whitelisted script
+        if let inner = explicitWaitTimeout {
+            return clamp(max(300.0, inner + 120.0))
+        }
+        if args.contains("--wait") || args.contains("--poll") {
+            if let inner = explicitGenericTimeout {
+                return clamp(max(600.0, inner + 120.0))
+            }
+            return 1800.0
+        }
+        if let inner = explicitGenericTimeout, inner > 300.0 {
+            return clamp(inner + 120.0)
+        }
+        return 300.0
+    }
+
     public struct LiveStreamConfig: Sendable {
         public let stdoutPath: String
         public let stderrPath: String
@@ -53,32 +208,51 @@ public enum ProcessRunner {
                 || norm.hasSuffix("/.agents/sidehatch/bin")
         }
 
-        let envPath = ProcessInfo.processInfo.environment["PATH"] ?? ""
-        var urls: [URL] = []
-        for seg in envPath.split(separator: ":") {
-            let s = String(seg)
-            guard !s.isEmpty, !isExcludedShimPath(s) else { continue }
-            let u = URL(fileURLWithPath: s, isDirectory: true)
-            if !urls.contains(where: { $0.path == u.path }) {
-                urls.append(u)
-            }
-        }
-        let standardPaths = [
+        let preferredUserToolPaths = [
             "\(home)/.local/bin",
             "/opt/homebrew/bin",
+            "/opt/homebrew/sbin",
             "/usr/local/bin",
             "/Applications/Docker.app/Contents/Resources/bin",
-            "/Applications/OrbStack.app/Contents/MacOS/xbin",
+            "/Applications/OrbStack.app/Contents/MacOS/xbin"
+        ]
+        let systemFallbackPaths = [
             "/usr/bin",
             "/bin",
             "/usr/sbin",
             "/sbin"
         ]
-        for rawPath in standardPaths where !isExcludedShimPath(rawPath) {
-            let u = URL(fileURLWithPath: rawPath, isDirectory: true)
+        let systemFallbackSet = Set(systemFallbackPaths)
+
+        let envPath = ProcessInfo.processInfo.environment["PATH"] ?? ""
+        var urls: [URL] = []
+        func appendUnique(_ raw: String) {
+            let norm = PathUtils.standardizedWithoutTouchingDisk(raw)
+            guard !norm.isEmpty, !isExcludedShimPath(norm) else { return }
+            let u = URL(fileURLWithPath: norm, isDirectory: true)
             if !urls.contains(where: { $0.path == u.path }) {
                 urls.append(u)
             }
+        }
+
+        // 1. Preserve explicit non-system PATH overrides (e.g. test fixtures or custom toolchains),
+        //    but defer LaunchServices default `/usr/bin:/bin:/usr/sbin:/sbin` until after Homebrew/user bins
+        //    so GUI-launched Sidehatch.app resolves `/opt/homebrew/bin/python3` instead of `/usr/bin/python3`.
+        for seg in envPath.split(separator: ":") {
+            let s = PathUtils.standardizedWithoutTouchingDisk(String(seg))
+            guard !s.isEmpty, !systemFallbackSet.contains(s) else { continue }
+            appendUnique(s)
+        }
+        // 2. Preferred user & package-manager tool directories
+        for rawPath in preferredUserToolPaths {
+            appendUnique(rawPath)
+        }
+        // 3. System default directories and any remaining envPath entries
+        for rawPath in systemFallbackPaths {
+            appendUnique(rawPath)
+        }
+        for seg in envPath.split(separator: ":") {
+            appendUnique(String(seg))
         }
         return urls
     }
@@ -267,7 +441,25 @@ public enum ProcessRunner {
         return env
     }
 
+    private final class AtomicFlag: @unchecked Sendable {
+        private let lock = NSLock()
+        private var flag = false
+
+        func set() {
+            lock.lock()
+            flag = true
+            lock.unlock()
+        }
+
+        var isSet: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return flag
+        }
+    }
+
     private final class PipeAccumulator: @unchecked Sendable {
+        private static let minStreamNudgeIntervalNs: UInt64 = 120_000_000 // 120ms coalescing for noisy stream output
         private let lock = NSLock()
         private var fd: Int32
         private var liveFD: Int32
@@ -275,6 +467,7 @@ public enum ProcessRunner {
         private var head = Data()
         private var tail = Data()
         private var totalBytes = 0
+        private var lastNudgeNs: UInt64 = 0
 
         init(fd: Int32, livePath: String? = nil, nudgeFIFOPath: String? = nil) {
             self.fd = fd
@@ -300,8 +493,17 @@ public enum ProcessRunner {
             }
         }
 
-        private func nudgeClientIfNeeded() {
+        private func nudgeClientIfNeeded(force: Bool = false) {
             guard let fifo = nudgeFIFOPath else { return }
+            let nowNs = DispatchTime.now().uptimeNanoseconds
+            lock.lock()
+            if !force && lastNudgeNs > 0 && nowNs >= lastNudgeNs && (nowNs - lastNudgeNs) < Self.minStreamNudgeIntervalNs {
+                lock.unlock()
+                return
+            }
+            lastNudgeNs = nowNs
+            lock.unlock()
+
             let nfd = Darwin.open(fifo, O_WRONLY | O_NONBLOCK | O_CLOEXEC)
             if nfd >= 0 {
                 var b: UInt8 = 0x32
@@ -322,13 +524,14 @@ public enum ProcessRunner {
                         Self.writeAll(lfd, base, count: raw.count)
                     }
                 }
-                nudgeClientIfNeeded()
+                nudgeClientIfNeeded(force: true)
             }
         }
 
         func drainUntilEOF() {
             var buf = [UInt8](repeating: 0, count: 32768)
             let halfCap = ProcessRunner.maxOutputBytes / 2
+            var wroteAnyLive = false
             while true {
                 let currentFD: Int32 = {
                     lock.lock()
@@ -371,8 +574,12 @@ public enum ProcessRunner {
                             Self.writeAll(currentLiveFD, base, count: n)
                         }
                     }
-                    nudgeClientIfNeeded()
+                    wroteAnyLive = true
+                    nudgeClientIfNeeded(force: false)
                 }
+            }
+            if wroteAnyLive {
+                nudgeClientIfNeeded(force: true)
             }
             closeFD()
         }
@@ -415,8 +622,8 @@ public enum ProcessRunner {
     }
 
     /// Spawns `executable` inside a dedicated POSIX process group (`PGID == childPID`).
-    /// Supports real-time zero-socket output streaming (`liveStream`), up to `7200s` (2h) monorepo timeouts,
-    /// full process-group `SIGTERM` cleanup grace window -> `SIGKILL` sweep, and bounded pipe drain.
+    /// Uses zero-polling kernel `kqueue` (`EVFILT_PROC` `.exit`) on both `childPID` and `watchClientPID`
+    /// so long-running 2h (`7200s`) tasks block in the kernel with zero timer wakeups until completion or disconnect.
     public static func runSubprocess(
         executable: String,
         args: [String],
@@ -525,45 +732,69 @@ public enum ProcessRunner {
         }
 
         let doneSem = DispatchSemaphore(value: 0)
+        let childExitedFlag = AtomicFlag()
+        let clientExitedFlag = AtomicFlag()
         let procQueue = DispatchQueue(label: "dev.sidehatch.proc.\(childPID)")
+
         let procSource = DispatchSource.makeProcessSource(identifier: childPID, eventMask: .exit, queue: procQueue)
         procSource.setEventHandler {
+            childExitedFlag.set()
             doneSem.signal()
         }
         procSource.resume()
+
+        let selfPID = Darwin.getpid()
+        var clientSource: DispatchSourceProcess?
+        if let cpid = watchClientPID, cpid > 1, cpid != selfPID {
+            if Darwin.kill(cpid, 0) != 0 && errno == ESRCH {
+                clientExitedFlag.set()
+                doneSem.signal()
+            } else {
+                let cs = DispatchSource.makeProcessSource(identifier: cpid, eventMask: .exit, queue: procQueue)
+                cs.setEventHandler {
+                    clientExitedFlag.set()
+                    doneSem.signal()
+                }
+                cs.resume()
+                clientSource = cs
+                // Double-check after kqueue registration to close the pre-resume exit race window
+                if Darwin.kill(cpid, 0) != 0 && errno == ESRCH {
+                    clientExitedFlag.set()
+                    doneSem.signal()
+                }
+            }
+        }
 
         var status: Int32 = 0
         var reaped = false
         if Darwin.waitpid(childPID, &status, WNOHANG) == childPID {
             reaped = true
+            childExitedFlag.set()
             doneSem.signal()
         }
 
         let clampedTimeout = max(1.0, min(maxAllowedTimeoutSeconds, timeout))
-        let deadline = Date().addingTimeInterval(clampedTimeout)
-        let selfPID = Darwin.getpid()
         var timedOut = false
         var clientDisconnected = false
 
         if !reaped {
-            while true {
-                let remaining = deadline.timeIntervalSinceNow
-                if remaining <= 0 {
+            if doneSem.wait(timeout: .now() + clampedTimeout) == .timedOut {
+                if Darwin.waitpid(childPID, &status, WNOHANG) == childPID {
+                    reaped = true
+                } else {
                     timedOut = true
-                    break
                 }
-                let slice = min(0.5, remaining)
-                if doneSem.wait(timeout: .now() + slice) == .success {
-                    break
-                }
-                if let cpid = watchClientPID, cpid > 1, cpid != selfPID {
-                    if Darwin.kill(cpid, 0) != 0 && errno == ESRCH {
-                        clientDisconnected = true
-                        break
-                    }
+            } else {
+                if Darwin.waitpid(childPID, &status, WNOHANG) == childPID {
+                    reaped = true
+                } else if clientExitedFlag.isSet && !childExitedFlag.isSet {
+                    clientDisconnected = true
                 }
             }
         }
+
+        clientSource?.cancel()
+        clientSource = nil
 
         if !reaped && (timedOut || clientDisconnected) {
             let graceDeadline = Date().addingTimeInterval(2.5)
@@ -571,7 +802,7 @@ public enum ProcessRunner {
                 _ = Darwin.kill(childPID, SIGTERM)
             }
             let remainingForLeader = max(0.05, graceDeadline.timeIntervalSinceNow)
-            if doneSem.wait(timeout: .now() + remainingForLeader) == .timedOut {
+            if !childExitedFlag.isSet && doneSem.wait(timeout: .now() + remainingForLeader) == .timedOut {
                 _ = Darwin.kill(-childPID, SIGKILL)
                 _ = Darwin.kill(childPID, SIGKILL)
             } else {
@@ -636,16 +867,73 @@ public enum ProcessRunner {
         return "\(prefix)\n... [Sidehatch truncated \(text.count - maxOutputCharacters) chars] ...\n\(suffix)"
     }
 
-    public static func extractErrorExcerpt(stderr: String, stdout: String, maxChars: Int = 240) -> String? {
+    public static func isTransientGitTransportFailure(stderr: String, exitCode: Int32) -> Bool {
+        guard exitCode != 0, exitCode != 2, exitCode != 124, exitCode != 130 else {
+            return false
+        }
+        let lower = stderr.lowercased()
+        let permanentMarkers = [
+            "repository not found",
+            "project not found",
+            "permission denied (publickey)",
+            "authentication failed",
+            "couldn't find remote ref",
+            "invalid refspec",
+            "does not appear to be a git repository"
+        ]
+        if permanentMarkers.contains(where: { lower.contains($0) }) {
+            return false
+        }
+        let transientMarkers = [
+            "could not read from remote repository",
+            "connection reset",
+            "connection closed",
+            "kex_exchange_identification",
+            "connection timed out",
+            "operation timed out",
+            "broken pipe",
+            "early eof",
+            "remote end hung up unexpectedly",
+            "temporary failure in name resolution"
+        ]
+        return transientMarkers.contains(where: { lower.contains($0) })
+    }
+
+    public static func extractErrorExcerpt(stderr: String, stdout: String, maxChars: Int = 320) -> String? {
         let source = !stderr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? stderr : stdout
         let lines = source
             .components(separatedBy: .newlines)
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
         guard !lines.isEmpty else { return nil }
-        let joined = lines.suffix(3).joined(separator: " | ")
+
+        let headlineMarkers = [
+            "fatal:", "error:", "ssh:", "kex_exchange_identification",
+            "modulenotfounderror", "runtimeerror", "http ", "connection "
+        ]
+        let tail = Array(lines.suffix(3))
+        var selected = tail
+        if lines.count > 3 {
+            let headCandidate = lines.first { ln in
+                let lower = ln.lowercased()
+                return headlineMarkers.contains(where: { lower.contains($0) })
+            } ?? lines[0]
+            if !tail.contains(headCandidate) {
+                selected = [headCandidate] + Array(lines.suffix(2))
+            }
+        }
+
+        let joined = selected.joined(separator: " | ")
         if joined.count <= maxChars {
             return joined
+        }
+        if selected.count >= 2 {
+            let headPrefix = String(selected[0].prefix(max(60, maxChars / 2 - 4)))
+            let tailSuffix = String(selected.dropFirst().joined(separator: " | ").suffix(max(60, maxChars - headPrefix.count - 5)))
+            let compact = "\(headPrefix) … | \(tailSuffix)"
+            if compact.count <= maxChars {
+                return compact
+            }
         }
         return "…" + String(joined.suffix(maxChars - 1))
     }

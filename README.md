@@ -15,8 +15,10 @@ Modern macOS AI agents (Gemini Desktop, Codex CLI, Claude, Cursor) run local com
 - **Native Visual Audit Log (`⌘L`) & Atomic Crash-Safe JSONL**:
   - Searchable, filterable macOS audit viewer (`All` / `OK` / `Failed` / `Blocked` / `Writes`) that distinguishes **policy blocks** (`allowed: false`) from **allowed commands returning non-zero exit codes or timeouts** (`allowed: true`, `exitCode`, `timedOut`, `errorExcerpt`).
   - Concurrent worker threads append via serialized `O_APPEND` writes with automatic `10 MiB` log rotation and startup JSONL self-healing.
-- **Zero-Socket Airlock IPC (`0%` Idle CPU) & Orphan Reaper**:
-  - Uses `DispatchSource` (`kqueue`) over POSIX `mkfifo` and atomic file envelopes under `$HOME/.agents/sidehatch/airlock` (`0700`), working inside strict offline sandboxes where sockets are unavailable.
+- **Zero-Socket Airlock IPC (`0%` Idle CPU), Kernel `kqueue` Supervision & Outer-Loop `sidehatch wait`**:
+  - Uses `DispatchSource` (`kqueue`: `EVFILT_VNODE` on `airlock/requests` + `EVFILT_PROC` `.exit` on both child processes and calling clients + `120ms` stream FIFO nudge coalescing) over POSIX `mkfifo` and atomic file envelopes under `$HOME/.agents/sidehatch/airlock` (`0700`) — zero `0.5s`/`1.5s` busy-polling timers.
+  - Automatically infers `1500s–7200s` timeouts for long-running external waits (compilation, remote `tmux`/`agy` handoffs, CI pipelines, and rollout watchers) so transparent `python3` shims never abort prematurely at `300s`.
+  - Built-in **`sidehatch wait` (`watch`)** outer-loop supervisor blocks internally via `kqueue` `EVFILT_PROC` across `1..N` heterogeneous long-running jobs (`--cmd "<label>=<cmd>"`, `--mode all|any`, `--fail-fast`, `--json`), buffering noisy logs to `/tmp/sidehatch-wait-*.log` so host AI apps (e.g. Gemini App) are not repeatedly woken up by short status-polling loops.
   - Automatically reaps stale response files and per-request FIFOs left behind if an agent client process is cancelled mid-flight (`ESRCH`), and coalesces concurrent locked-write prompts into a single modal dialog.
 - **Three Zero-Glue Integration Modes**:
   1. **`git` Domain Gateway & Shared Common-Dir Relay**: Pin allowed Git hosts (e.g., `github.com` or enterprise Git servers). Reuses host SSH keys and `ssh-agent`, enforces an explicit safe Git flag allowlist, separates `read` (`fetch`, `pull`, `ls-remote`) from `write` (`push`, `clone`, `submodule update`), and shares a single `flock`-serialized bare relay per `--git-common-dir` across all linked Git worktrees (`sidehatch gc` reclaims idle relays).

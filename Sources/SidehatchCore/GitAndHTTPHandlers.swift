@@ -130,14 +130,30 @@ extension ExecutionEngine {
         }
 
         let gitPath = ProcessRunner.resolveSystemTool("git")
-        let result = ProcessRunner.runSubprocess(
+        let hostEnv = ProcessRunner.buildHostEnvironment(envFiles: [])
+        var result = ProcessRunner.runSubprocess(
             executable: gitPath,
             args: ["-C", baseDir, subcmd] + subArgs,
             cwd: baseDir,
-            env: ProcessRunner.buildHostEnvironment(envFiles: []),
+            env: hostEnv,
             timeout: timeout,
             liveStream: liveStream
         )
+        if tier == .read,
+           timeout > 5.0,
+           liveStream == nil,
+           ProcessRunner.isTransientGitTransportFailure(stderr: result.stderr, exitCode: result.exitCode) {
+            Thread.sleep(forTimeInterval: 0.8)
+            let remainingTimeout = max(5.0, timeout - Date().timeIntervalSince(started))
+            result = ProcessRunner.runSubprocess(
+                executable: gitPath,
+                args: ["-C", baseDir, subcmd] + subArgs,
+                cwd: baseDir,
+                env: hostEnv,
+                timeout: remainingTimeout,
+                liveStream: nil
+            )
+        }
         let elapsed = Int(Date().timeIntervalSince(started) * 1000)
         let excerpt = result.exitCode == 0 ? nil : ProcessRunner.extractErrorExcerpt(stderr: result.stderr, stdout: result.stdout)
         recordAudit(

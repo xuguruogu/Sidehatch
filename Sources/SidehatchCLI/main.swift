@@ -33,34 +33,9 @@ private func sendWithLiveTerminalStreaming(_ req: AirlockRequest, layout: Airloc
 
 private enum ShimDispatcher {
     static let remoteGitSubcommands: Set<String> = ["fetch", "pull", "push", "ls-remote", "clone"]
-    private static let longRunningDockerSubcommands: Set<String> = [
-        "build", "test", "pull", "up", "verify", "debug", "migrate-ccache", "tune-vm"
-    ]
 
     static func inferDefaultExecTimeout(scriptOrExecPath: String, args: [String]) -> Double {
-        let joined = ([scriptOrExecPath] + args).joined(separator: " ")
-        if scriptOrExecPath.hasSuffix("/poll_ci.py") || args.contains(where: { $0.hasSuffix("poll_ci.py") }) {
-            for (idx, tok) in args.enumerated() {
-                if tok == "--timeout-seconds", idx + 1 < args.count, let inner = Double(args[idx + 1]) {
-                    return min(ProcessRunner.maxAllowedTimeoutSeconds, max(720.0, inner + 90.0))
-                }
-                if tok.hasPrefix("--timeout-seconds="),
-                   let inner = Double(tok.dropFirst("--timeout-seconds=".count)) {
-                    return min(ProcessRunner.maxAllowedTimeoutSeconds, max(720.0, inner + 90.0))
-                }
-            }
-            return 900.0
-        }
-        if scriptOrExecPath.hasSuffix("/ci_docker.py") || args.contains(where: { $0.hasSuffix("ci_docker.py") }) {
-            if args.contains(where: { longRunningDockerSubcommands.contains($0) }) {
-                return 3600.0
-            }
-            return 300.0
-        }
-        if joined.contains("pb_local.py") || joined.contains("pb_remote.py") {
-            return 3600.0
-        }
-        return 300.0
+        ProcessRunner.inferDefaultExecTimeout(scriptOrExecPath: scriptOrExecPath, args: args)
     }
 
     static func resolveRealBinaryPath(named name: String, excludingDir: String) -> String {
@@ -199,6 +174,7 @@ private func printUsage() {
       sidehatch git [--timeout <sec>] [-C <repo>] <fetch|pull|push|ls-remote|submodule|clone> [args...]
       sidehatch http <profile-id> <METHOD> <path-or-https-url> [--header K:V] [--data BODY] [--output FILE] [--timeout <sec>]
       sidehatch exec [--profile <id>] [--timeout <sec>] <executable-or-python3> [args...]
+      sidehatch wait [--mode all|any] [--fail-fast] [--timeout <sec>] [--heartbeat <sec>] [--tail-lines <N>] [--json] --cmd "<label>=<cmd>" [--cmd ...]
       sidehatch policy propose --reason "<why>" --file <proposal.json>
       sidehatch reload [--wait-idle <sec>] [--force] [--json]
       sidehatch self-update [--repo <Sidehatch-dir>] [--skip-tests] [--wait-idle <sec>] [--force]
@@ -217,6 +193,469 @@ private func parsePingPID(_ stdout: String) -> Int32? {
     if let n = obj["oldPID"] as? Int32 { return n }
     if let n = obj["oldPID"] as? Int { return Int32(n) }
     return nil
+}
+
+private final class WaitJobSlot: @unchecked Sendable {
+    let index: Int
+    let label: String
+    let command: String
+    let logPath: String
+    let startedAt: Date
+    var pid: pid_t = 0
+    var source: DispatchSourceProcess?
+    var finished: Bool = false
+    var killedBySupervisor: Bool = false
+    var exitCode: Int32 = -1
+    var finishedAt: Date?
+
+    init(index: Int, label: String, command: String, logPath: String, startedAt: Date) {
+        self.index = index
+        self.label = label
+        self.command = command
+        self.logPath = logPath
+        self.startedAt = startedAt
+    }
+}
+
+private func parseLabeledWaitSpec(_ raw: String, fallbackIndex: Int) -> (label: String, command: String) {
+    if let eq = raw.firstIndex(of: "=") {
+        let prefix = String(raw[..<eq]).trimmingCharacters(in: .whitespaces)
+        let cmd = String(raw[raw.index(after: eq)...]).trimmingCharacters(in: .whitespaces)
+        let isValidLabel = !prefix.isEmpty && !cmd.isEmpty && prefix.unicodeScalars.allSatisfy { sc in
+            CharacterSet.alphanumerics.contains(sc) || sc == "." || sc == "_" || sc == "-"
+        }
+        if isValidLabel {
+            return (prefix, cmd)
+        }
+    }
+    return ("job-\(fallbackIndex)", raw)
+}
+
+private func tailLinesFromFile(_ path: String, maxLines: Int) -> String {
+    guard maxLines > 0, let text = try? String(contentsOfFile: path, encoding: .utf8) else {
+        return ""
+    }
+    let lines = text.components(separatedBy: .newlines)
+    let trimmed = (lines.last == "") ? Array(lines.dropLast()) : lines
+    if trimmed.count <= maxLines {
+        return trimmed.joined(separator: "\n")
+    }
+    return trimmed.suffix(maxLines).joined(separator: "\n")
+}
+
+/// Event-driven outer-loop supervisor (`sidehatch wait`) that monitors 1..N long-running tasks
+/// (builds, P6N rollouts, BK-CI polls, bare-metal handoffs) concurrently inside ONE background process
+/// using kernel `kqueue` process exit notifications (`0` polling wakeups, buffered per-job logs).
+private func runWaitCommand(rest: [String], cwd: String, layout: AirlockLayout) -> Int32 {
+    var mode = "all" // "all" or "any"
+    var failFast = false
+    var timeoutSec: Double = 7200.0
+    var heartbeatSec: Double = 180.0
+    var tailLines: Int = 40
+    var jsonOut = false
+    var quietEvents = false
+    var rawSpecs: [String] = []
+
+    var i = 0
+    while i < rest.count {
+        switch rest[i] {
+        case "--mode":
+            guard i + 1 < rest.count, ["all", "any"].contains(rest[i + 1]) else {
+                fputs("sidehatch wait: --mode requires 'all' or 'any'\n", stderr)
+                return 2
+            }
+            mode = rest[i + 1]
+            i += 2
+        case "--any":
+            mode = "any"
+            i += 1
+        case "--all":
+            mode = "all"
+            i += 1
+        case "--fail-fast":
+            failFast = true
+            i += 1
+        case "--timeout":
+            guard i + 1 < rest.count, let t = Double(rest[i + 1]), t > 0 else {
+                fputs("sidehatch wait: --timeout requires positive seconds\n", stderr)
+                return 2
+            }
+            timeoutSec = min(14400.0, t)
+            i += 2
+        case "--heartbeat":
+            guard i + 1 < rest.count, let h = Double(rest[i + 1]), h >= 0 else {
+                fputs("sidehatch wait: --heartbeat requires non-negative seconds (0 to disable)\n", stderr)
+                return 2
+            }
+            heartbeatSec = h
+            i += 2
+        case "--tail-lines":
+            guard i + 1 < rest.count, let n = Int(rest[i + 1]), n >= 0 else {
+                fputs("sidehatch wait: --tail-lines requires non-negative integer\n", stderr)
+                return 2
+            }
+            tailLines = n
+            i += 2
+        case "--json":
+            jsonOut = true
+            i += 1
+        case "--quiet", "-q":
+            quietEvents = true
+            i += 1
+        case "--cmd", "-c":
+            guard i + 1 < rest.count else {
+                fputs("sidehatch wait: --cmd requires '<label>=<command>' or '<command>'\n", stderr)
+                return 2
+            }
+            rawSpecs.append(rest[i + 1])
+            i += 2
+        case "--":
+            let rem = Array(rest[(i + 1)...])
+            if !rem.isEmpty {
+                rawSpecs.append(rem.joined(separator: " "))
+            }
+            i = rest.count
+        case "-h", "--help":
+            print("""
+            usage: sidehatch wait [options] --cmd "<label>=<command>" [--cmd ...]
+
+            Runs 1..N long-blocking watchers concurrently inside a single quiet outer process
+            (event-driven via macOS kqueue EVFILT_PROC, buffering noisy logs to /tmp) so AI agents
+            only track ONE background command instead of round-robin polling.
+
+            OPTIONS:
+              --cmd, -c "<label>=<cmd>"  Task command to supervise (repeatable)
+              --mode <all|any>           Wait for all tasks (default) or return on first finished task
+              --fail-fast                In --mode all, abort remaining tasks immediately if any task exits non-zero
+              --timeout <sec>            Overall outer timeout in seconds (default: 7200, max: 14400)
+              --heartbeat <sec>          Single-line stderr heartbeat interval (default: 180; 0 = silent)
+              --tail-lines <N>           Log tail lines per task in final report (default: 40; failures show >= 100)
+              --quiet, -q                Suppress intermediate stderr progress lines; emit final summary only
+              --json                     Emit structured JSON final report to stdout
+            """)
+            return 0
+        default:
+            fputs("sidehatch wait: unknown option '\(rest[i])' (pass --cmd \"label=command\")\n", stderr)
+            return 2
+        }
+    }
+
+    guard !rawSpecs.isEmpty else {
+        fputs("sidehatch wait: provide at least one --cmd \"<label>=<command>\"\n", stderr)
+        return 2
+    }
+
+    let selfPID = ProcessInfo.processInfo.processIdentifier
+    let startedAt = Date()
+    var childEnv = ProcessRunner.buildHostEnvironment(envFiles: [])
+    let existingPath = childEnv["PATH"] ?? "/usr/bin:/bin"
+    childEnv["PATH"] = "\(layout.shimsDir.path):\(layout.binDir.path):\(existingPath)"
+
+    let cEnvp: [UnsafeMutablePointer<CChar>?] = childEnv.map { strdup("\($0.key)=\($0.value)") } + [nil]
+    defer { for ptr in cEnvp { if let p = ptr { free(p) } } }
+
+    let stateLock = NSLock()
+    let eventSem = DispatchSemaphore(value: 0)
+    let procQueue = DispatchQueue(label: "dev.sidehatch.wait.supervisor")
+    var slots: [WaitJobSlot] = []
+
+    func reapSlotIfExited(_ slot: WaitJobSlot) -> Bool {
+        stateLock.lock()
+        if slot.finished || slot.pid <= 0 {
+            let done = slot.finished
+            stateLock.unlock()
+            return done
+        }
+        let pid = slot.pid
+        stateLock.unlock()
+
+        var st: Int32 = 0
+        let w = Darwin.waitpid(pid, &st, WNOHANG)
+        guard w == pid else { return false }
+
+        let rc: Int32
+        if (st & 0x7f) == 0 {
+            rc = (st >> 8) & 0xff
+        } else {
+            rc = 128 + (st & 0x7f)
+        }
+        let now = Date()
+        stateLock.lock()
+        if !slot.finished {
+            slot.finished = true
+            slot.exitCode = rc
+            slot.finishedAt = now
+        }
+        let suppressed = quietEvents || jsonOut || slot.killedBySupervisor
+        let dur = Int(now.timeIntervalSince(slot.startedAt))
+        let lbl = slot.label
+        stateLock.unlock()
+
+        if !suppressed {
+            fputs("[sidehatch wait] DONE \(lbl) exit=\(rc) (\(dur)s)\n", stderr)
+        }
+        return true
+    }
+
+    for (idx, spec) in rawSpecs.enumerated() {
+        let parsed = parseLabeledWaitSpec(spec, fallbackIndex: idx + 1)
+        let safeLabel = parsed.label.replacingOccurrences(of: "/", with: "_")
+        let logPath = "/tmp/sidehatch-wait-\(selfPID)-\(idx + 1)-\(safeLabel).log"
+        let slot = WaitJobSlot(index: idx, label: parsed.label, command: parsed.command, logPath: logPath, startedAt: startedAt)
+        slots.append(slot)
+
+        let logFD = Darwin.open(logPath, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0o600)
+        let devNull = Darwin.open("/dev/null", O_RDONLY | O_CLOEXEC)
+
+        var actions: posix_spawn_file_actions_t? = nil
+        posix_spawn_file_actions_init(&actions)
+        if devNull >= 0 {
+            posix_spawn_file_actions_adddup2(&actions, devNull, STDIN_FILENO)
+        }
+        if logFD >= 0 {
+            posix_spawn_file_actions_adddup2(&actions, logFD, STDOUT_FILENO)
+            posix_spawn_file_actions_adddup2(&actions, logFD, STDERR_FILENO)
+        }
+        if devNull > STDERR_FILENO { posix_spawn_file_actions_addclose(&actions, devNull) }
+        if logFD > STDERR_FILENO { posix_spawn_file_actions_addclose(&actions, logFD) }
+        if FileManager.default.fileExists(atPath: cwd) {
+            _ = cwd.withCString { posix_spawn_file_actions_addchdir_np(&actions, $0) }
+        }
+
+        var attr: posix_spawnattr_t? = nil
+        posix_spawnattr_init(&attr)
+        posix_spawnattr_setflags(&attr, Int16(POSIX_SPAWN_SETPGROUP))
+        posix_spawnattr_setpgroup(&attr, 0)
+
+        let bashBin = "/bin/bash"
+        let cArgv: [UnsafeMutablePointer<CChar>?] = [strdup(bashBin), strdup("-c"), strdup(parsed.command), nil]
+        var childPID: pid_t = 0
+        let spawnErr = bashBin.withCString { execPtr in
+            cArgv.withUnsafeBufferPointer { argvBuf in
+                cEnvp.withUnsafeBufferPointer { envpBuf in
+                    Darwin.posix_spawn(&childPID, execPtr, &actions, &attr, argvBuf.baseAddress, envpBuf.baseAddress)
+                }
+            }
+        }
+        for p in cArgv { if let p = p { free(p) } }
+        posix_spawnattr_destroy(&attr)
+        posix_spawn_file_actions_destroy(&actions)
+        if logFD >= 0 { Darwin.close(logFD) }
+        if devNull >= 0 { Darwin.close(devNull) }
+
+        if spawnErr != 0 || childPID <= 0 {
+            stateLock.lock()
+            slot.finished = true
+            slot.exitCode = 127
+            slot.finishedAt = Date()
+            stateLock.unlock()
+            try? "sidehatch wait: failed spawning '\(parsed.command)': \(String(cString: strerror(spawnErr)))\n"
+                .write(toFile: logPath, atomically: true, encoding: .utf8)
+            eventSem.signal()
+            continue
+        }
+
+        stateLock.lock()
+        slot.pid = childPID
+        stateLock.unlock()
+
+        let src = DispatchSource.makeProcessSource(identifier: childPID, eventMask: .exit, queue: procQueue)
+        src.setEventHandler {
+            _ = reapSlotIfExited(slot)
+            eventSem.signal()
+        }
+        src.resume()
+        stateLock.lock()
+        slot.source = src
+        stateLock.unlock()
+
+        if reapSlotIfExited(slot) {
+            eventSem.signal()
+        }
+    }
+
+    if !quietEvents && !jsonOut {
+        let names = slots.map(\.label).joined(separator: ", ")
+        fputs("[sidehatch wait] Supervising \(slots.count) job(s) [mode=\(mode), timeout=\(Int(timeoutSec))s]: \(names)\n", stderr)
+    }
+
+    let deadline = startedAt.addingTimeInterval(timeoutSec)
+    var nextHeartbeat = heartbeatSec > 0 ? startedAt.addingTimeInterval(heartbeatSec) : Date.distantFuture
+    var timedOut = false
+
+    while true {
+        for slot in slots {
+            _ = reapSlotIfExited(slot)
+        }
+
+        stateLock.lock()
+        let doneCount = slots.filter(\.finished).count
+        let failedCount = slots.filter { $0.finished && $0.exitCode != 0 }.count
+        let runningLabels = slots.filter { !$0.finished }.map(\.label)
+        stateLock.unlock()
+
+        if mode == "any" && doneCount >= 1 {
+            break
+        }
+        if mode == "all" {
+            if doneCount == slots.count {
+                break
+            }
+            if failFast && failedCount > 0 {
+                break
+            }
+        }
+
+        let now = Date()
+        let remTotal = deadline.timeIntervalSince(now)
+        if remTotal <= 0 {
+            timedOut = true
+            break
+        }
+
+        if heartbeatSec > 0 && now >= nextHeartbeat {
+            if !quietEvents && !jsonOut && !runningLabels.isEmpty {
+                let elapsed = Int(now.timeIntervalSince(startedAt))
+                fputs("[sidehatch wait] HEARTBEAT elapsed=\(elapsed)s done=\(doneCount)/\(slots.count) running=\(runningLabels.joined(separator: ","))\n", stderr)
+            }
+            nextHeartbeat = now.addingTimeInterval(heartbeatSec)
+        }
+
+        let remHb = heartbeatSec > 0 ? max(0.05, nextHeartbeat.timeIntervalSince(now)) : remTotal
+        let waitSlice = min(remTotal, remHb)
+        _ = eventSem.wait(timeout: .now() + waitSlice)
+    }
+
+    // Terminate any remaining in-flight process groups cleanly (e.g. on --mode any, --fail-fast, or timeout)
+    var toTerminate: [WaitJobSlot] = []
+    stateLock.lock()
+    for slot in slots where !slot.finished && slot.pid > 0 {
+        slot.killedBySupervisor = true
+        toTerminate.append(slot)
+    }
+    stateLock.unlock()
+
+    if !toTerminate.isEmpty {
+        for slot in toTerminate {
+            if Darwin.kill(-slot.pid, SIGTERM) != 0 {
+                _ = Darwin.kill(slot.pid, SIGTERM)
+            }
+        }
+        let termGrace = Date().addingTimeInterval(0.6)
+        while Date() < termGrace {
+            var allReaped = true
+            for slot in toTerminate {
+                if !reapSlotIfExited(slot) {
+                    allReaped = false
+                }
+            }
+            if allReaped { break }
+            Darwin.usleep(30_000)
+        }
+        for slot in toTerminate {
+            if !reapSlotIfExited(slot) {
+                _ = Darwin.kill(-slot.pid, SIGKILL)
+                _ = Darwin.kill(slot.pid, SIGKILL)
+                var st: Int32 = 0
+                while Darwin.waitpid(slot.pid, &st, 0) < 0 && errno == EINTR {}
+                stateLock.lock()
+                slot.finished = true
+                slot.exitCode = timedOut ? 124 : 130
+                slot.finishedAt = Date()
+                stateLock.unlock()
+            } else if timedOut {
+                stateLock.lock()
+                slot.exitCode = 124
+                stateLock.unlock()
+            }
+        }
+    }
+
+    for slot in slots {
+        stateLock.lock()
+        let src = slot.source
+        slot.source = nil
+        stateLock.unlock()
+        src?.cancel()
+    }
+
+    let totalElapsed = round(Date().timeIntervalSince(startedAt) * 100.0) / 100.0
+    var overallExit: Int32 = 0
+    if timedOut {
+        overallExit = 124
+    } else if mode == "any" {
+        let completed = slots
+            .filter { !$0.killedBySupervisor && $0.finished }
+            .sorted { ($0.finishedAt ?? .distantFuture) < ($1.finishedAt ?? .distantFuture) }
+        overallExit = completed.first?.exitCode ?? 1
+    } else {
+        if let firstBad = slots.first(where: { $0.exitCode != 0 }) {
+            overallExit = firstBad.exitCode
+        }
+    }
+
+    if jsonOut {
+        var jobsArr: [[String: Any]] = []
+        for slot in slots {
+            let dur = round((slot.finishedAt ?? Date()).timeIntervalSince(slot.startedAt) * 100.0) / 100.0
+            let linesCount = (slot.exitCode == 0) ? tailLines : max(tailLines, 100)
+            let stateStr: String
+            if timedOut && slot.killedBySupervisor {
+                stateStr = "timed_out"
+            } else if slot.killedBySupervisor {
+                stateStr = "cancelled"
+            } else if slot.exitCode == 0 {
+                stateStr = "succeeded"
+            } else {
+                stateStr = "failed"
+            }
+            jobsArr.append([
+                "label": slot.label,
+                "command": slot.command,
+                "state": stateStr,
+                "exit_code": Int(slot.exitCode),
+                "duration_sec": dur,
+                "log_file": slot.logPath,
+                "log_tail": tailLinesFromFile(slot.logPath, maxLines: linesCount)
+            ])
+        }
+        let report: [String: Any] = [
+            "ok": overallExit == 0,
+            "mode": mode,
+            "timed_out": timedOut,
+            "exit_code": Int(overallExit),
+            "elapsed_sec": totalElapsed,
+            "jobs": jobsArr
+        ]
+        if let data = try? JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted, .sortedKeys]),
+           let str = String(data: data, encoding: .utf8) {
+            print(str)
+        }
+        return overallExit
+    }
+
+    let headerState = timedOut ? "TIMEOUT" : (overallExit == 0 ? "OK" : "FAILED(exit=\(overallExit))")
+    print("=== sidehatch wait [\(headerState)] mode=\(mode) elapsed=\(totalElapsed)s ===")
+    for slot in slots {
+        let dur = round((slot.finishedAt ?? Date()).timeIntervalSince(slot.startedAt) * 100.0) / 100.0
+        let tag: String
+        if timedOut && slot.killedBySupervisor {
+            tag = "TIMEOUT(124)"
+        } else if slot.killedBySupervisor {
+            tag = "CANCELLED"
+        } else if slot.exitCode == 0 {
+            tag = "OK(0)"
+        } else {
+            tag = "FAIL(\(slot.exitCode))"
+        }
+        print("[\(slot.label)] \(tag) | \(dur)s | log=\(slot.logPath)")
+        let linesCount = (slot.exitCode == 0) ? tailLines : max(tailLines, 100)
+        let tail = tailLinesFromFile(slot.logPath, maxLines: linesCount)
+        if !tail.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            print(tail)
+        }
+    }
+    return overallExit
 }
 
 private func runReloadCommand(rest: [String], cwd: String, layout: AirlockLayout) -> Int32 {
@@ -559,6 +998,9 @@ private func runDirectCLI(args: [String], layout: AirlockLayout) -> Int32 {
             exec: ExecRequestPayload(profileId: profileId, executable: executable, args: execArgs)
         )
         return emitAndReturn(sendWithLiveTerminalStreaming(req, layout: layout))
+
+    case "wait", "watch":
+        return runWaitCommand(rest: rest, cwd: cwd, layout: layout)
 
     case "policy":
         guard rest.first == "propose" else {

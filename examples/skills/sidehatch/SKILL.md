@@ -41,14 +41,24 @@ sidehatch http <profile-id> GET "https://api.github.com/repos/org/repo/releases"
 # 4. Run a script or binary under a specific proxied-exec profile (live streaming, up to 7200s)
 sidehatch exec --timeout 3600 --profile <profile-id> python3 "$HOME/.agents/skills/demo/client.py" --arg value
 
-# 5. Propose a new capability profile and wait for native UI approval
+# 5. Supervise 1..N long-running jobs (builds, rollouts, handoffs, CI) in ONE quiet outer loop (zero short polling)
+sidehatch wait --mode all --fail-fast --timeout 3600 --json \
+  --cmd "docker=python3 ~/.agents/skills/patchbuild/scripts/pb_remote.py -q docker ..." \
+  --cmd "ci=python3 ~/.agents/skills/devops/scripts/poll_ci.py --preset fkvsql --resolve-commit <SHA>"
+
+# 6. Propose a new capability profile and wait for native UI approval
 sidehatch policy propose --reason "Enable read-only access to docs API" --file /tmp/sidehatch-proposal.json
 
-# 6. Autonomous self-update, graceful daemon hot-reload, and git-relay GC
+# 7. Autonomous self-update, graceful daemon hot-reload, and git-relay GC
 sidehatch self-update --repo "$HOME/Documents/cpp/Sidehatch"
 sidehatch reload --wait-idle 30
 sidehatch gc
 ```
+
+## Anti-Wakeup Protocol for Long External Waits
+
+- **Never poll status endpoints in tight outer tool loops**: Use each skill's built-in blocking watcher (`handoff-wait`, `pb_remote.py -q` / `wait-build`, `p6n_ops.py wait` / `--poll`, `poll_ci.py`, `gongfeng.py mr-wait`, `perf_ops.py wait`) or combine heterogeneous jobs under one **`sidehatch wait`** command.
+- **Maximize background status wait intervals**: When a single outer watcher backgrounds in an AI host (e.g. `client:command_status`), always pass the maximum wait window (`WaitDurationSeconds: 45`) and bounded output (`OutputCharacterCount: 2000`) to avoid waking the host app repeatedly.
 
 ## Gotchas
 

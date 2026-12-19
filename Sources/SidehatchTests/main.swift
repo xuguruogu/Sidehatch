@@ -722,6 +722,143 @@ func testLiveOutputStreaming7200sTimeoutAndShimPathExclusion() throws {
     print("[PASS] testLiveOutputStreaming7200sTimeoutAndShimPathExclusion")
 }
 
+func testToolPathPrecedenceErrorExcerptAndGitRetryClassification() {
+    let oldPath = ProcessInfo.processInfo.environment["PATH"]
+    defer {
+        if let old = oldPath {
+            setenv("PATH", old, 1)
+        } else {
+            unsetenv("PATH")
+        }
+    }
+
+    // 1. Simulate LaunchServices GUI PATH (/usr/bin:/bin:/usr/sbin:/sbin): Homebrew must precede /usr/bin
+    setenv("PATH", "/usr/bin:/bin:/usr/sbin:/sbin", 1)
+    let launchDirs = ProcessRunner.defaultSearchDirectories().map(\.path)
+    if let brewIdx = launchDirs.firstIndex(of: "/opt/homebrew/bin"),
+       let usrIdx = launchDirs.firstIndex(of: "/usr/bin") {
+        check(brewIdx < usrIdx, "/opt/homebrew/bin (\(brewIdx)) must precede /usr/bin (\(usrIdx)) under LaunchServices PATH")
+    } else {
+        check(false, "missing /opt/homebrew/bin or /usr/bin in defaultSearchDirectories: \(launchDirs)")
+    }
+
+    // 2. Explicit non-system PATH entry must still take top precedence over Homebrew
+    setenv("PATH", "/tmp/custom-toolchain-bin:/usr/bin:/bin", 1)
+    let customDirs = ProcessRunner.defaultSearchDirectories().map(\.path)
+    let expectedCustom = PathUtils.standardizedWithoutTouchingDisk("/tmp/custom-toolchain-bin")
+    if let customIdx = customDirs.firstIndex(of: expectedCustom),
+       let brewIdx = customDirs.firstIndex(of: "/opt/homebrew/bin") {
+        check(customIdx < brewIdx, "custom non-system PATH entry must precede /opt/homebrew/bin")
+    } else {
+        check(false, "custom non-system PATH entry (\(expectedCustom)) missing from \(customDirs)")
+    }
+
+    // 3. Error excerpt must retain leading root-cause headline when trailing lines are generic boilerplate
+    let multiLineGitErr = """
+    ssh: connect to host 100.12.0.5 port 22: Connection reset by peer
+    fatal: Could not read from remote repository.
+
+    Please make sure you have the correct access rights
+    and the repository exists.
+    """
+    let excerpt = ProcessRunner.extractErrorExcerpt(stderr: multiLineGitErr, stdout: "") ?? ""
+    check(excerpt.contains("Connection reset by peer"), "excerpt must preserve leading ssh root cause: \(excerpt)")
+    check(excerpt.contains("and the repository exists."), "excerpt must preserve final diagnostic line: \(excerpt)")
+
+    // 4. Transient vs permanent Git transport error classification
+    check(ProcessRunner.isTransientGitTransportFailure(stderr: multiLineGitErr, exitCode: 128), "SSH connection reset must be retryable")
+    check(!ProcessRunner.isTransientGitTransportFailure(stderr: "ERROR: Repository not found.\nfatal: Could not read from remote repository.", exitCode: 128), "Repository not found must not retry")
+    check(!ProcessRunner.isTransientGitTransportFailure(stderr: "git@git.woa.com: Permission denied (publickey).\nfatal: Could not read from remote repository.", exitCode: 128), "publickey auth failure must not retry")
+    check(!ProcessRunner.isTransientGitTransportFailure(stderr: multiLineGitErr, exitCode: 124), "timeout 124 must not retry")
+    print("[PASS] testToolPathPrecedenceErrorExcerptAndGitRetryClassification")
+}
+
+func testLongWaitTimeoutInferenceAndZeroPollClientDisconnect() throws {
+    // 1. Long-wait script timeout inference must prevent 300s premature termination
+    let fleetBuildTimeout = ProcessRunner.inferDefaultExecTimeout(
+        scriptOrExecPath: "/Users/tester/.agents/skills/devcloud-fleet/scripts/devcloud_fleet.py",
+        args: ["build-test", "--local", "~/Documents/cpp/fkvsql", "--timeout", "180"]
+    )
+    check(fleetBuildTimeout == 7200.0, "devcloud_fleet.py build-test per-CTest --timeout 180 must NOT shrink 7200s outer timeout, got \(fleetBuildTimeout)")
+
+    let handoffWaitTimeout = ProcessRunner.inferDefaultExecTimeout(
+        scriptOrExecPath: "/Users/tester/.agents/skills/devcloud-fleet/scripts/devcloud_fleet.py",
+        args: ["handoff-wait", "--task-id", "t1,t2", "--timeout", "2400"]
+    )
+    check(handoffWaitTimeout == 2520.0, "handoff-wait --timeout 2400 must add 120s cushion -> 2520s, got \(handoffWaitTimeout)")
+
+    let handoffDefaultWait = ProcessRunner.inferDefaultExecTimeout(
+        scriptOrExecPath: "/Users/tester/.agents/skills/devcloud-fleet/scripts/devcloud_fleet.py",
+        args: ["handoff-wait", "--all-active"]
+    )
+    check(handoffDefaultWait == 7200.0, "handoff-wait default timeout must be 7200s, got \(handoffDefaultWait)")
+
+    let p6nPollTimeout = ProcessRunner.inferDefaultExecTimeout(
+        scriptOrExecPath: "/Users/tester/.agents/skills/p6n-release/scripts/p6n_ops.py",
+        args: ["bin-rollout", "mmtestfkvsqlstore", "--build-id", "123", "--apply", "--poll"]
+    )
+    check(p6nPollTimeout == 3600.0, "p6n_ops.py --poll must default to 3600s, got \(p6nPollTimeout)")
+
+    let clusterRolloutTimeout = ProcessRunner.inferDefaultExecTimeout(
+        scriptOrExecPath: "/Users/tester/.agents/skills/fkvsql-ops/scripts/fkvsql_cluster_ops.py",
+        args: ["rollout-stage", "mmtestfkvsql", "--stage", "store", "--apply", "--poll"]
+    )
+    check(clusterRolloutTimeout == 3600.0, "fkvsql_cluster_ops.py rollout-stage --poll must default to 3600s, got \(clusterRolloutTimeout)")
+
+    let pbWaitBuildTimeout = ProcessRunner.inferDefaultExecTimeout(
+        scriptOrExecPath: "/Users/tester/.agents/skills/patchbuild/scripts/pb_remote.py",
+        args: ["wait-build", "24790001,24790002", "--for-release"]
+    )
+    check(pbWaitBuildTimeout == 7200.0, "pb_remote.py wait-build must default to 7200s, got \(pbWaitBuildTimeout)")
+
+    let gongfengWaitTimeout = ProcessRunner.inferDefaultExecTimeout(
+        scriptOrExecPath: "/Users/tester/.agents/skills/gongfeng/scripts/gongfeng.py",
+        args: ["mr-wait", "wxg-infra/fkvsql", "--iid", "1479", "--land"]
+    )
+    check(gongfengWaitTimeout == 3600.0, "gongfeng.py mr-wait must default to 3600s, got \(gongfengWaitTimeout)")
+
+    let perfWaitTimeout = ProcessRunner.inferDefaultExecTimeout(
+        scriptOrExecPath: "/Users/tester/.agents/skills/weprofile/scripts/perf_ops.py",
+        args: ["trigger", "mmtestfkvsqlstore", "--sbin", "mmtestfkvsqlstore", "--type", "on-cpu", "--wait"]
+    )
+    check(perfWaitTimeout == 1800.0, "perf_ops.py --wait must default to 1800s, got \(perfWaitTimeout)")
+
+    // 2. Event-driven kqueue watchClientPID disconnect must terminate subprocess immediately (< 1.5s) with exitCode 130
+    let pyBin = ProcessRunner.resolveSystemTool("python3")
+    var dummyClientPID: pid_t = 0
+    let dummyArgs: [UnsafeMutablePointer<CChar>?] = [strdup(pyBin), strdup("-c"), strdup("import time; time.sleep(0.25)"), nil]
+    defer { for p in dummyArgs { if let p = p { free(p) } } }
+    let dummyEnvMap = ProcessRunner.buildHostEnvironment(envFiles: [])
+    let dummyEnv: [UnsafeMutablePointer<CChar>?] = dummyEnvMap.map { strdup("\($0.key)=\($0.value)") } + [nil]
+    defer { for p in dummyEnv { if let p = p { free(p) } } }
+    let spawnRc = pyBin.withCString { execPtr in
+        dummyArgs.withUnsafeBufferPointer { aBuf in
+            dummyEnv.withUnsafeBufferPointer { eBuf in
+                Darwin.posix_spawn(&dummyClientPID, execPtr, nil, nil, aBuf.baseAddress, eBuf.baseAddress)
+            }
+        }
+    }
+    check(spawnRc == 0 && dummyClientPID > 0, "spawned dummy client process")
+    DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + .milliseconds(350)) {
+        var st: Int32 = 0
+        _ = Darwin.waitpid(dummyClientPID, &st, 0)
+    }
+
+    let t0 = Date()
+    let disconnectRes = ProcessRunner.runSubprocess(
+        executable: pyBin,
+        args: ["-c", "import time; time.sleep(30)"],
+        cwd: nil,
+        env: dummyEnvMap,
+        timeout: 30,
+        watchClientPID: dummyClientPID
+    )
+    let disconnectElapsed = Date().timeIntervalSince(t0)
+    check(disconnectRes.exitCode == 130, "expected exitCode 130 on client disconnect, got \(disconnectRes.exitCode)")
+    check(disconnectElapsed < 3.0, "kqueue client-exit watcher must reap promptly without waiting 30s (elapsed=\(disconnectElapsed)s)")
+    print("[PASS] testLongWaitTimeoutInferenceAndZeroPollClientDisconnect")
+}
+
 do {
     testHostMatcherAndGitURLParsing()
     testGitFlagAllowlist()
@@ -736,7 +873,9 @@ do {
     try testConcurrentAtomicAuditAppendAndCorruptionSelfHeal()
     try testSerializedWriteApprovalAndStaleIPCReaper()
     try testLiveOutputStreaming7200sTimeoutAndShimPathExclusion()
-    print("ALL 13 SIDEHATCH TEST SUITES PASSED")
+    testToolPathPrecedenceErrorExcerptAndGitRetryClassification()
+    try testLongWaitTimeoutInferenceAndZeroPollClientDisconnect()
+    print("ALL 15 SIDEHATCH TEST SUITES PASSED")
 } catch {
     fputs("FAIL: uncaught error: \(error)\n", stderr)
     exit(1)
