@@ -27,6 +27,8 @@ public final class ExecutionEngine: @unchecked Sendable {
 
     public let policyStore: SealedPolicyStore
     public let layout: AirlockLayout
+    public let powerAssertion = PowerAssertionManager()
+    public let detachedJobs: DetachedJobManager
     public weak var approvalDelegate: ApprovalDelegate?
     public var onStateChanged: (@Sendable () -> Void)?
     public var onReloadRequested: (@Sendable () -> Void)?
@@ -51,6 +53,7 @@ public final class ExecutionEngine: @unchecked Sendable {
     ) throws {
         self.policyStore = policyStore
         self.layout = layout
+        self.detachedJobs = DetachedJobManager(layout: layout)
         let loaded = (try? policyStore.load()) ?? PolicyStoreData()
         self.policyData = loaded
 
@@ -196,6 +199,14 @@ public final class ExecutionEngine: @unchecked Sendable {
         stateLock.lock(); defer { stateLock.unlock() }; return _activeRequestsCount
     }
 
+    public var activeBackgroundJobsCount: Int {
+        detachedJobs.activeJobsCount
+    }
+
+    public var isHoldingSleepAssertion: Bool {
+        powerAssertion.isHeld
+    }
+
     public var recentAudits: [AuditEntry] {
         stateLock.lock(); defer { stateLock.unlock() }; return _recentAudits
     }
@@ -238,6 +249,8 @@ public final class ExecutionEngine: @unchecked Sendable {
             policy: snapshot,
             masterActive: masterActive,
             writeValve: writeValve,
+            activeBackgroundJobs: detachedJobs.activeJobsCount,
+            sleepAssertionActive: powerAssertion.isHeld,
             layout: layout,
             cliBinarySourcePath: cliBinaryPathForShims
         )
@@ -248,13 +261,21 @@ public final class ExecutionEngine: @unchecked Sendable {
         stateLock.lock()
         _activeRequestsCount += 1
         stateLock.unlock()
+        powerAssertion.retain(reason: "Sidehatch active build or release task")
         onStateChanged?()
     }
 
     func endActivity() {
+        var didDecrement = false
         stateLock.lock()
-        _activeRequestsCount = max(0, _activeRequestsCount - 1)
+        if _activeRequestsCount > 0 {
+            _activeRequestsCount -= 1
+            didDecrement = true
+        }
         stateLock.unlock()
+        if didDecrement {
+            powerAssertion.release()
+        }
         onStateChanged?()
     }
 
@@ -313,13 +334,22 @@ public final class ExecutionEngine: @unchecked Sendable {
     }
 
     public func handle(_ request: AirlockRequest, reqID: String? = nil) -> AirlockResponse {
+        let clientPID: pid_t? = {
+            guard let id = reqID else { return nil }
+            let parts = id.split(separator: "_")
+            guard parts.count >= 3, let raw = Int32(parts[1]), raw > 1 else { return nil }
+            return raw
+        }()
+
         switch request.kind {
         case .ping:
             let payload: [String: Any] = [
                 "status": "ok",
                 "pid": ProcessInfo.processInfo.processIdentifier,
                 "masterActive": masterActive,
-                "writeValve": writeValve.manifestLabel()
+                "writeValve": writeValve.manifestLabel(),
+                "activeBackgroundJobs": detachedJobs.activeJobsCount,
+                "sleepAssertionActive": powerAssertion.isHeld
             ]
             let data = (try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])) ?? Data()
             return AirlockResponse(ok: true, exitCode: 0, stdout: (String(data: data, encoding: .utf8) ?? "{}") + "\n")
@@ -331,6 +361,8 @@ public final class ExecutionEngine: @unchecked Sendable {
                 daemonPID: ProcessInfo.processInfo.processIdentifier,
                 masterActive: masterActive,
                 writeValve: writeValve.manifestLabel(),
+                activeBackgroundJobs: detachedJobs.activeJobsCount,
+                sleepAssertionActive: powerAssertion.isHeld,
                 shimsDirectory: layout.shimsDir.path,
                 binDirectory: layout.binDir.path,
                 envScriptPath: layout.envScriptURL.path,
@@ -350,6 +382,22 @@ public final class ExecutionEngine: @unchecked Sendable {
         case .reload:
             return handleReload(request.reload ?? ReloadRequestPayload(), cwd: request.cwd)
 
+        case .bg:
+            guard let bgPayload = request.bg else {
+                return AirlockResponse(ok: false, exitCode: 2, stderr: "Sidehatch: missing bg payload.\n")
+            }
+            // Read-only inspection / cancellation of existing detached jobs works even while paused;
+            // launching a new detached job requires `masterActive == true`.
+            if bgPayload.action == .start && !masterActive {
+                recordAudit(AuditEntry(profileId: "system", tier: .read, allowed: false, durationMs: 0, summary: "bg start", reason: "Sidehatch is paused"))
+                return AirlockResponse(
+                    ok: false,
+                    exitCode: 77,
+                    stderr: "Sidehatch is currently Paused in the macOS menu bar. Click the Sidehatch icon to resume.\n"
+                )
+            }
+            return detachedJobs.handleRequest(bgPayload, cwd: request.cwd, engine: self, watchClientPID: clientPID)
+
         case .git, .http, .exec:
             break
         }
@@ -367,12 +415,6 @@ public final class ExecutionEngine: @unchecked Sendable {
         defer { endActivity() }
 
         let liveStream = makeLiveStreamConfig(for: request, reqID: reqID)
-        let clientPID: pid_t? = {
-            guard let id = reqID else { return nil }
-            let parts = id.split(separator: "_")
-            guard parts.count >= 3, let raw = Int32(parts[1]), raw > 1 else { return nil }
-            return raw
-        }()
 
         switch request.kind {
         case .git:
@@ -509,7 +551,7 @@ public final class ExecutionEngine: @unchecked Sendable {
         let remaining = activeRequestsCount
         if remaining > 0 && !payload.force {
             let elapsed = Int(Date().timeIntervalSince(started) * 1000)
-            let msg = "Sidehatch reload deferred: \(remaining) request(s) still in flight after \(Int(payload.graceSeconds))s. Retry when idle or pass --force."
+            let msg = "Sidehatch reload deferred: \(remaining) request(s)/background job(s) still in flight after \(Int(payload.graceSeconds))s. Retry when idle or pass --force."
             recordAudit(
                 AuditEntry(
                     profileId: "system",

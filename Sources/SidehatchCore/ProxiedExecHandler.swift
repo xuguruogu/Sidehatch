@@ -1,8 +1,17 @@
 import Foundation
 
+struct PreparedAuthorizedExec: Sendable {
+    let profile: CapabilityProfile
+    let tier: AccessTier
+    let summary: String
+    let actualBin: String
+    let args: [String]
+    let safeExecCwd: String
+    let baseChildEnv: [String: String]
+}
+
 extension ExecutionEngine {
-    func handleProxiedExec(_ req: ExecRequestPayload, cwd: String?, timeout: Double, liveStream: ProcessRunner.LiveStreamConfig? = nil, watchClientPID: pid_t? = nil) -> AirlockResponse {
-        let started = Date()
+    func prepareAuthorizedExec(_ req: ExecRequestPayload, cwd: String?) -> Result<PreparedAuthorizedExec, AirlockResponse> {
         let home = PathUtils.realUserHome()
         let snapshot = currentPolicySnapshot()
 
@@ -31,30 +40,40 @@ extension ExecutionEngine {
         }
 
         guard let profile = candidateProfiles.first else {
-            return AirlockResponse(
-                ok: false,
-                exitCode: 2,
-                stderr: "Sidehatch exec: '\(targetFileToVerify)' is not covered by any registered proxied-exec profile.\n"
+            return .failure(
+                AirlockResponse(
+                    ok: false,
+                    exitCode: 2,
+                    stderr: "Sidehatch exec: '\(targetFileToVerify)' is not covered by any registered proxied-exec profile.\n"
+                )
             )
         }
         guard profile.enabled else {
-            return AirlockResponse(ok: false, exitCode: 2, stderr: "Sidehatch exec: profile '\(profile.id)' is disabled in the menu bar.\n")
+            return .failure(
+                AirlockResponse(ok: false, exitCode: 2, stderr: "Sidehatch exec: profile '\(profile.id)' is disabled in the menu bar.\n")
+            )
         }
 
         let fileName = URL(fileURLWithPath: targetFileToVerify).lastPathComponent
         if profile.blockedFilenames.contains(fileName) {
             recordAudit(AuditEntry(profileId: profile.id, tier: .write, allowed: false, durationMs: 0, summary: fileName, reason: "Blocked filename"))
-            return AirlockResponse(ok: false, exitCode: 2, stderr: "Sidehatch exec: '\(fileName)' is blocked by profile policy.\n")
+            return .failure(
+                AirlockResponse(ok: false, exitCode: 2, stderr: "Sidehatch exec: '\(fileName)' is blocked by profile policy.\n")
+            )
         }
 
         let inAllowedDir = profile.allowedDirectories.contains { PathUtils.isInsideDirectory(targetFileToVerify, directory: $0, homeDir: home) }
         let inAllowedExec = profile.allowedExecutables.contains { PathUtils.canonicalPath($0, homeDir: home) == targetFileToVerify }
         guard inAllowedDir || inAllowedExec else {
-            return AirlockResponse(ok: false, exitCode: 2, stderr: "Sidehatch exec: '\(targetFileToVerify)' is outside profile '\(profile.id)' allowed paths.\n")
+            return .failure(
+                AirlockResponse(ok: false, exitCode: 2, stderr: "Sidehatch exec: '\(targetFileToVerify)' is outside profile '\(profile.id)' allowed paths.\n")
+            )
         }
 
         if let trustErr = ProcessRunner.verifyOwnerAndPermissions(path: targetFileToVerify) {
-            return AirlockResponse(ok: false, exitCode: 2, stderr: "Sidehatch exec security check failed: \(trustErr)\n")
+            return .failure(
+                AirlockResponse(ok: false, exitCode: 2, stderr: "Sidehatch exec security check failed: \(trustErr)\n")
+            )
         }
 
         let tier = ProcessRunner.classifyExecTier(fileName: fileName, args: req.args, writeKeywords: profile.writeKeywords)
@@ -64,7 +83,9 @@ extension ExecutionEngine {
         let writeAuth = authorizeWriteIfNeeded(tier: tier, profile: profile, summary: summary, cwd: cwd)
         if !writeAuth.ok {
             recordAudit(AuditEntry(profileId: profile.id, tier: tier, allowed: false, durationMs: 0, summary: summary, reason: writeAuth.error))
-            return AirlockResponse(ok: false, exitCode: 2, stderr: "Sidehatch: \(writeAuth.error ?? "write locked")\n")
+            return .failure(
+                AirlockResponse(ok: false, exitCode: 2, stderr: "Sidehatch: \(writeAuth.error ?? "write locked")\n")
+            )
         }
 
         var childEnv = ProcessRunner.buildHostEnvironment(envFiles: profile.envFiles)
@@ -73,6 +94,38 @@ extension ExecutionEngine {
                 childEnv[envKey] = val
             }
         }
+
+        let actualBin = pythonScriptArg != nil ? ProcessRunner.resolveSystemTool("python3") : targetFileToVerify
+        let safeExecCwd = Self.selectExecWorkingDirectory(
+            requestedCwd: cwd,
+            args: req.args,
+            scriptPath: pythonScriptArg,
+            fallbackDir: layout.baseDir.path,
+            homeDir: home
+        )
+        return .success(
+            PreparedAuthorizedExec(
+                profile: profile,
+                tier: tier,
+                summary: summary,
+                actualBin: actualBin,
+                args: req.args,
+                safeExecCwd: safeExecCwd,
+                baseChildEnv: childEnv
+            )
+        )
+    }
+
+    func executePreparedExec(
+        _ prepared: PreparedAuthorizedExec,
+        timeout: Double,
+        liveStream: ProcessRunner.LiveStreamConfig? = nil,
+        watchClientPID: pid_t? = nil,
+        onSpawned: (@Sendable (pid_t) -> Void)? = nil
+    ) -> AirlockResponse {
+        let started = Date()
+        var childEnv = prepared.baseChildEnv
+        let profile = prepared.profile
 
         var activeProxy: DomainFenceProxy?
         if profile.enforceChildSandbox {
@@ -119,22 +172,15 @@ extension ExecutionEngine {
         }
         defer { activeProxy?.stop() }
 
-        let actualBin = pythonScriptArg != nil ? ProcessRunner.resolveSystemTool("python3") : targetFileToVerify
-        let safeExecCwd = Self.selectExecWorkingDirectory(
-            requestedCwd: cwd,
-            args: req.args,
-            scriptPath: pythonScriptArg,
-            fallbackDir: layout.baseDir.path,
-            homeDir: home
-        )
         let res = ProcessRunner.runSubprocess(
-            executable: actualBin,
-            args: req.args,
-            cwd: safeExecCwd,
+            executable: prepared.actualBin,
+            args: prepared.args,
+            cwd: prepared.safeExecCwd,
             env: childEnv,
             timeout: timeout,
             liveStream: liveStream,
-            watchClientPID: watchClientPID
+            watchClientPID: watchClientPID,
+            onSpawned: onSpawned
         )
         let elapsed = Int(Date().timeIntervalSince(started) * 1000)
         let isTimeout = res.exitCode == 124
@@ -142,16 +188,31 @@ extension ExecutionEngine {
         recordAudit(
             AuditEntry(
                 profileId: profile.id,
-                tier: tier,
+                tier: prepared.tier,
                 allowed: true,
                 durationMs: elapsed,
-                summary: summary,
+                summary: prepared.summary,
                 exitCode: res.exitCode,
                 timedOut: isTimeout,
                 errorExcerpt: excerpt
             )
         )
         return res
+    }
+
+    func handleProxiedExec(
+        _ req: ExecRequestPayload,
+        cwd: String?,
+        timeout: Double,
+        liveStream: ProcessRunner.LiveStreamConfig? = nil,
+        watchClientPID: pid_t? = nil
+    ) -> AirlockResponse {
+        switch prepareAuthorizedExec(req, cwd: cwd) {
+        case .failure(let errResp):
+            return errResp
+        case .success(let prepared):
+            return executePreparedExec(prepared, timeout: timeout, liveStream: liveStream, watchClientPID: watchClientPID)
+        }
     }
 
     /// Avoid setting subprocess CWD inside macOS TCC-protected folders (`~/Documents`, `~/Desktop`, `~/Downloads`)

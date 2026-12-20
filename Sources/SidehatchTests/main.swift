@@ -823,6 +823,12 @@ func testLongWaitTimeoutInferenceAndZeroPollClientDisconnect() throws {
     )
     check(perfWaitTimeout == 1800.0, "perf_ops.py --wait must default to 1800s, got \(perfWaitTimeout)")
 
+    let releasePipelineTimeout = ProcessRunner.inferDefaultExecTimeout(
+        scriptOrExecPath: "/Users/tester/.agents/skills/fkvsql-ops/scripts/fkvsql_cluster_ops.py",
+        args: ["release-pipeline", "mmtestfkvsql", "--apply"]
+    )
+    check(releasePipelineTimeout == 7200.0, "fkvsql_cluster_ops.py release-pipeline must default to 7200s, got \(releasePipelineTimeout)")
+
     // 2. Event-driven kqueue watchClientPID disconnect must terminate subprocess immediately (< 1.5s) with exitCode 130
     let pyBin = ProcessRunner.resolveSystemTool("python3")
     var dummyClientPID: pid_t = 0
@@ -859,6 +865,197 @@ func testLongWaitTimeoutInferenceAndZeroPollClientDisconnect() throws {
     print("[PASS] testLongWaitTimeoutInferenceAndZeroPollClientDisconnect")
 }
 
+func testDetachedBackgroundJobsSurviveClientDisconnectAndHoldPowerAssertion() throws {
+    // 1. Reference-counted PowerAssertionManager lifecycle
+    let pwr = PowerAssertionManager()
+    check(!pwr.isHeld && pwr.retainCountValue == 0, "power assertion initially idle")
+    pwr.retain(reason: "unit test outer")
+    check(pwr.isHeld && pwr.retainCountValue == 1, "power assertion held after retain 1")
+    pwr.retain(reason: "unit test nested")
+    check(pwr.isHeld && pwr.retainCountValue == 2, "power assertion held after retain 2")
+    pwr.release()
+    check(pwr.isHeld && pwr.retainCountValue == 1, "power assertion still held after first release")
+    pwr.release()
+    check(!pwr.isHeld && pwr.retainCountValue == 0, "power assertion released when retain count returns to 0")
+
+    // 2. End-to-end daemon-owned detached jobs (`bg`): multi-step pipeline, short-wait 75 without killing job,
+    //    policy gate, fail-fast step skip, and explicit `bg cancel`
+    let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("sidehatch-bg-\(UUID().uuidString)", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+    let layout = AirlockLayout(baseDir: tmpDir)
+    let store = SealedPolicyStore(fileURL: tmpDir.appendingPathComponent("sealed.json"), secretBackend: InMemorySecretBackend())
+    let engine = try ExecutionEngine(policyStore: store, layout: layout)
+    engine.writeValve = .indefinite
+
+    let scriptsDir = tmpDir.appendingPathComponent("scripts", isDirectory: true)
+    try FileManager.default.createDirectory(at: scriptsDir, withIntermediateDirectories: true)
+    let pipelineScript = scriptsDir.appendingPathComponent("pipeline_step.py")
+    let scriptCode = """
+    import sys, time
+    mode = sys.argv[1]
+    label = sys.argv[2] if len(sys.argv) > 2 else "default"
+    sys.stdout.write(f"START:{mode}:{label}\\n")
+    sys.stdout.flush()
+    if mode == "sleep":
+        dur = float(sys.argv[3])
+        time.sleep(dur)
+        sys.stdout.write(f"DONE:{mode}:{label}\\n")
+        sys.stdout.flush()
+    elif mode == "fail":
+        sys.stderr.write(f"ERROR:{label} verification failed\\n")
+        sys.stderr.flush()
+        sys.exit(7)
+    """
+    try scriptCode.write(to: pipelineScript, atomically: true, encoding: .utf8)
+    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: pipelineScript.path)
+
+    try engine.updatePersistentPolicy { data in
+        data.profiles = [
+            CapabilityProfile(
+                id: "bg-prof",
+                displayName: "BG Pipeline",
+                kind: .proxiedExec,
+                allowedHosts: ["localhost"],
+                allowedDirectories: [scriptsDir.path],
+                writeKeywords: ["deploy"],
+                enforceChildSandbox: false
+            )
+        ]
+    }
+
+    let server = AirlockServer(layout: layout, handlerWithRequestID: { req, reqID in
+        engine.handle(req, reqID: reqID)
+    })
+    try server.start()
+    defer { server.stop() }
+
+    // 2a. Unauthorized script path outside allowedDirectories must be rejected upfront before detaching
+    let badStart = AirlockClient.send(
+        AirlockRequest(
+            kind: .bg,
+            cwd: tmpDir.path,
+            timeoutSeconds: 10,
+            bg: DetachedJobRequestPayload(
+                action: .start,
+                jobId: "unauthorized-job",
+                steps: [DetachedJobStepSpec(label: "bad", exec: ExecRequestPayload(executable: "python3", args: ["/tmp/nonexistent_untrusted.py"]))]
+            )
+        ),
+        layout: layout
+    )
+    check(!badStart.ok && badStart.exitCode == 2, "unauthorized bg start must fail upfront")
+
+    // 2b. Start 2-step detached pipeline; pass a dead client PID on `start` requestID to prove client death does NOT kill detached job!
+    let startReq = AirlockRequest(
+        kind: .bg,
+        cwd: tmpDir.path,
+        timeoutSeconds: 10,
+        bg: DetachedJobRequestPayload(
+            action: .start,
+            jobId: "release-pipeline-1",
+            steps: [
+                DetachedJobStepSpec(label: "build", exec: ExecRequestPayload(executable: "python3", args: [pipelineScript.path, "sleep", "build", "0.65"])),
+                DetachedJobStepSpec(label: "rollout", exec: ExecRequestPayload(executable: "python3", args: [pipelineScript.path, "sleep", "rollout", "0.45"]))
+            ]
+        )
+    )
+    let startResp = engine.handle(startReq, reqID: "1700000000000_999997_DEADCLIENT")
+    check(startResp.ok && startResp.stdout.contains("\"release-pipeline-1\""), "detached job started: \(startResp.stderr)")
+    check(engine.isHoldingSleepAssertion, "engine must hold macOS sleep assertion while detached job is running")
+    check(engine.activeBackgroundJobsCount == 1, "activeBackgroundJobsCount must equal 1")
+
+    // Short `bg wait` window (0.2s) expires with exit 75 (`wait_expired: true`) while job keeps running uninterrupted
+    let peekWait = AirlockClient.send(
+        AirlockRequest(
+            kind: .bg,
+            cwd: tmpDir.path,
+            timeoutSeconds: 5,
+            bg: DetachedJobRequestPayload(action: .wait, jobId: "release-pipeline-1", waitTimeoutSeconds: 0.2, tailLines: 20)
+        ),
+        layout: layout
+    )
+    check(peekWait.exitCode == DetachedJobManager.exitStillRunning, "short bg wait must return 75 when still running, got \(peekWait.exitCode)")
+    check(peekWait.stdout.contains("\"wait_expired\" : true") && peekWait.stdout.contains("\"running\""), "short bg wait must report wait_expired + running")
+
+    // Full `bg wait` completes with exit 0 and both steps' output
+    let fullWait = AirlockClient.send(
+        AirlockRequest(
+            kind: .bg,
+            cwd: tmpDir.path,
+            timeoutSeconds: 10,
+            bg: DetachedJobRequestPayload(action: .wait, jobId: "release-pipeline-1", waitTimeoutSeconds: 8.0, tailLines: 40)
+        ),
+        layout: layout
+    )
+    check(fullWait.ok && fullWait.exitCode == 0, "full bg wait must succeed: \(fullWait.stdout) \(fullWait.stderr)")
+    check(fullWait.stdout.contains("DONE:sleep:build") && fullWait.stdout.contains("DONE:sleep:rollout"), "log_tail must contain both steps: \(fullWait.stdout)")
+
+    // Wait briefly for worker defer block to release activity
+    Thread.sleep(forTimeInterval: 0.1)
+    check(!engine.isHoldingSleepAssertion && engine.activeRequestsCount == 0, "sleep assertion must release once detached job completes")
+
+    // 2c. Multi-step fail-fast: step 1 exits 7 -> step 2 must be marked `skipped` and never executed
+    _ = AirlockClient.send(
+        AirlockRequest(
+            kind: .bg,
+            cwd: tmpDir.path,
+            timeoutSeconds: 10,
+            bg: DetachedJobRequestPayload(
+                action: .start,
+                jobId: "failfast-pipeline",
+                steps: [
+                    DetachedJobStepSpec(label: "vcs-gate", exec: ExecRequestPayload(executable: "python3", args: [pipelineScript.path, "fail", "vcs-gate"])),
+                    DetachedJobStepSpec(label: "p6n-apply", exec: ExecRequestPayload(executable: "python3", args: [pipelineScript.path, "sleep", "should-not-run", "0.1"]))
+                ]
+            )
+        ),
+        layout: layout
+    )
+    let failWait = AirlockClient.send(
+        AirlockRequest(
+            kind: .bg,
+            cwd: tmpDir.path,
+            timeoutSeconds: 10,
+            bg: DetachedJobRequestPayload(action: .wait, jobId: "failfast-pipeline", waitTimeoutSeconds: 5.0, tailLines: 30)
+        ),
+        layout: layout
+    )
+    check(!failWait.ok && failWait.exitCode == 7, "fail-fast bg job must propagate step 1 exit code 7, got \(failWait.exitCode)")
+    check(failWait.stdout.contains("\"skipped\"") && !failWait.stdout.contains("START:sleep:should-not-run"), "step 2 must be skipped on fail-fast")
+
+    // 2d. Explicit `bg cancel` terminates an active long-running detached job cleanly
+    _ = AirlockClient.send(
+        AirlockRequest(
+            kind: .bg,
+            cwd: tmpDir.path,
+            timeoutSeconds: 10,
+            bg: DetachedJobRequestPayload(
+                action: .start,
+                jobId: "cancel-target",
+                steps: [
+                    DetachedJobStepSpec(label: "long-sleep", exec: ExecRequestPayload(executable: "python3", args: [pipelineScript.path, "sleep", "long", "30"]))
+                ]
+            )
+        ),
+        layout: layout
+    )
+    Thread.sleep(forTimeInterval: 0.25)
+    let cancelResp = AirlockClient.send(
+        AirlockRequest(
+            kind: .bg,
+            cwd: tmpDir.path,
+            timeoutSeconds: 10,
+            bg: DetachedJobRequestPayload(action: .cancel, jobId: "cancel-target", tailLines: 20)
+        ),
+        layout: layout
+    )
+    check(cancelResp.ok && cancelResp.stdout.contains("\"cancelled\""), "bg cancel must transition job to cancelled: \(cancelResp.stdout)")
+    Thread.sleep(forTimeInterval: 0.1)
+    check(!engine.isHoldingSleepAssertion, "sleep assertion must release after bg cancel")
+    print("[PASS] testDetachedBackgroundJobsSurviveClientDisconnectAndHoldPowerAssertion")
+}
+
 do {
     testHostMatcherAndGitURLParsing()
     testGitFlagAllowlist()
@@ -875,7 +1072,8 @@ do {
     try testLiveOutputStreaming7200sTimeoutAndShimPathExclusion()
     testToolPathPrecedenceErrorExcerptAndGitRetryClassification()
     try testLongWaitTimeoutInferenceAndZeroPollClientDisconnect()
-    print("ALL 15 SIDEHATCH TEST SUITES PASSED")
+    try testDetachedBackgroundJobsSurviveClientDisconnectAndHoldPowerAssertion()
+    print("ALL 16 SIDEHATCH TEST SUITES PASSED")
 } catch {
     fputs("FAIL: uncaught error: \(error)\n", stderr)
     exit(1)

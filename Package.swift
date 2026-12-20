@@ -15,7 +15,10 @@ let package = Package(
     targets: [
         .target(
             name: "SidehatchCore",
-            path: "Sources/SidehatchCore"
+            path: "Sources/SidehatchCore",
+            linkerSettings: [
+                .linkedFramework("IOKit")
+            ]
         ),
         .executableTarget(
             name: "SidehatchCLI",

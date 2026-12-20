@@ -9,6 +9,7 @@ public struct AirlockLayout: Sendable {
     public let inflightDir: URL
     public let responsesDir: URL
     public let streamsDir: URL
+    public let jobsDir: URL
     public let shimsDir: URL
     public let binDir: URL
     public let notifyFIFO: URL
@@ -33,6 +34,7 @@ public struct AirlockLayout: Sendable {
         self.inflightDir = airlockDir.appendingPathComponent("inflight", isDirectory: true)
         self.responsesDir = airlockDir.appendingPathComponent("responses", isDirectory: true)
         self.streamsDir = airlockDir.appendingPathComponent("streams", isDirectory: true)
+        self.jobsDir = airlockDir.appendingPathComponent("jobs", isDirectory: true)
         self.shimsDir = root.appendingPathComponent("shims", isDirectory: true)
         self.binDir = root.appendingPathComponent("bin", isDirectory: true)
         self.notifyFIFO = runDir.appendingPathComponent("notify.fifo")
@@ -47,7 +49,7 @@ public struct AirlockLayout: Sendable {
         for dir in [baseDir, shimsDir, binDir] {
             try fm.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o755])
         }
-        for privateDir in [airlockDir, runDir, requestsDir, inflightDir, responsesDir, streamsDir] {
+        for privateDir in [airlockDir, runDir, requestsDir, inflightDir, responsesDir, streamsDir, jobsDir] {
             try fm.createDirectory(at: privateDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
             try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: privateDir.path)
         }
@@ -491,6 +493,8 @@ public enum ShimManager {
         policy: PolicyStoreData,
         masterActive: Bool,
         writeValve: WriteValveState,
+        activeBackgroundJobs: Int = 0,
+        sleepAssertionActive: Bool = false,
         layout: AirlockLayout = AirlockLayout(),
         cliBinarySourcePath: String? = nil
     ) throws {
@@ -558,6 +562,8 @@ public enum ShimManager {
             daemonPID: ProcessInfo.processInfo.processIdentifier,
             masterActive: masterActive,
             writeValve: writeValve.manifestLabel(),
+            activeBackgroundJobs: activeBackgroundJobs,
+            sleepAssertionActive: sleepAssertionActive,
             shimsDirectory: layout.shimsDir.path,
             binDirectory: layout.binDir.path,
             envScriptPath: layout.envScriptURL.path,

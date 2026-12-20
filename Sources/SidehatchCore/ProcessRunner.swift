@@ -88,10 +88,16 @@ public enum ProcessRunner {
             return 300.0
         }
 
-        // 4. P6N dual-track release & FKVSQL 4-stage cluster rollout watchers
+        // 4. P6N dual-track release & FKVSQL 4-stage cluster rollout / end-to-end release-pipeline watchers
         if scriptOrExecPath.hasSuffix("/p6n_ops.py")
             || scriptOrExecPath.hasSuffix("/fkvsql_cluster_ops.py")
             || args.contains(where: { $0.hasSuffix("p6n_ops.py") || $0.hasSuffix("fkvsql_cluster_ops.py") }) {
+            if args.contains("release-pipeline") {
+                if let inner = explicitWaitTimeout ?? explicitGenericTimeout {
+                    return clamp(max(3600.0, inner + 120.0))
+                }
+                return 7200.0
+            }
             let longP6NSubcmds: Set<String> = ["wait", "poll-bin", "poll-cntr", "cntr-rollout", "bin-rollout", "rollout-stage"]
             if args.contains(where: { longP6NSubcmds.contains($0) }) || args.contains("--poll") || args.contains("--wait") {
                 if let inner = explicitWaitTimeout ?? explicitGenericTimeout {
@@ -165,11 +171,13 @@ public enum ProcessRunner {
         public let stdoutPath: String
         public let stderrPath: String
         public let nudgeFIFOPath: String?
+        public let append: Bool
 
-        public init(stdoutPath: String, stderrPath: String, nudgeFIFOPath: String? = nil) {
+        public init(stdoutPath: String, stderrPath: String, nudgeFIFOPath: String? = nil, append: Bool = false) {
             self.stdoutPath = stdoutPath
             self.stderrPath = stderrPath
             self.nudgeFIFOPath = nudgeFIFOPath
+            self.append = append
         }
     }
 
@@ -469,11 +477,12 @@ public enum ProcessRunner {
         private var totalBytes = 0
         private var lastNudgeNs: UInt64 = 0
 
-        init(fd: Int32, livePath: String? = nil, nudgeFIFOPath: String? = nil) {
+        init(fd: Int32, livePath: String? = nil, nudgeFIFOPath: String? = nil, append: Bool = false) {
             self.fd = fd
             self.nudgeFIFOPath = nudgeFIFOPath
             if let lp = livePath {
-                self.liveFD = Darwin.open(lp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0o600)
+                let flags = O_WRONLY | O_CREAT | (append ? O_APPEND : O_TRUNC) | O_CLOEXEC
+                self.liveFD = Darwin.open(lp, flags, 0o600)
             } else {
                 self.liveFD = -1
             }
@@ -631,7 +640,8 @@ public enum ProcessRunner {
         env: [String: String],
         timeout: Double,
         liveStream: LiveStreamConfig? = nil,
-        watchClientPID: pid_t? = nil
+        watchClientPID: pid_t? = nil,
+        onSpawned: (@Sendable (pid_t) -> Void)? = nil
     ) -> AirlockResponse {
         var outPipe: [Int32] = [-1, -1]
         var errPipe: [Int32] = [-1, -1]
@@ -712,8 +722,11 @@ public enum ProcessRunner {
             )
         }
 
-        let outAcc = PipeAccumulator(fd: outPipe[0], livePath: liveStream?.stdoutPath, nudgeFIFOPath: liveStream?.nudgeFIFOPath)
-        let errAcc = PipeAccumulator(fd: errPipe[0], livePath: liveStream?.stderrPath, nudgeFIFOPath: liveStream?.nudgeFIFOPath)
+        onSpawned?(childPID)
+
+        let appendLive = liveStream?.append ?? false
+        let outAcc = PipeAccumulator(fd: outPipe[0], livePath: liveStream?.stdoutPath, nudgeFIFOPath: liveStream?.nudgeFIFOPath, append: appendLive)
+        let errAcc = PipeAccumulator(fd: errPipe[0], livePath: liveStream?.stderrPath, nudgeFIFOPath: liveStream?.nudgeFIFOPath, append: appendLive)
         defer {
             outAcc.closeLiveFD()
             errAcc.closeLiveFD()

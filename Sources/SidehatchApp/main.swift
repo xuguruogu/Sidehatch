@@ -201,6 +201,8 @@ final class SidehatchAppDelegate: NSObject, NSApplicationDelegate {
         let active = engine.masterActive
         let valve = engine.writeValve
         let inflight = engine.activeRequestsCount
+        let bgCount = engine.activeBackgroundJobsCount
+        let sleepHeld = engine.isHoldingSleepAssertion
 
         let iconMode: MenuIconMode
         var badgeTitle = ""
@@ -211,7 +213,12 @@ final class SidehatchAppDelegate: NSObject, NSApplicationDelegate {
             stateDescription = "Paused"
         } else if inflight > 0 {
             iconMode = .busy
-            stateDescription = "Active (Processing \(inflight) request\(inflight == 1 ? "" : "s")...)"
+            let sleepTag = sleepHeld ? " · Sleep Prevented" : ""
+            if bgCount > 0 {
+                stateDescription = "Active (\(inflight) active / \(bgCount) bg\(sleepTag))"
+            } else {
+                stateDescription = "Active (Processing \(inflight) request\(inflight == 1 ? "" : "s")\(sleepTag))"
+            }
         } else {
             switch valve {
             case .locked:

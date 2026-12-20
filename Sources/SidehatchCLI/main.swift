@@ -174,6 +174,11 @@ private func printUsage() {
       sidehatch git [--timeout <sec>] [-C <repo>] <fetch|pull|push|ls-remote|submodule|clone> [args...]
       sidehatch http <profile-id> <METHOD> <path-or-https-url> [--header K:V] [--data BODY] [--output FILE] [--timeout <sec>]
       sidehatch exec [--profile <id>] [--timeout <sec>] <executable-or-python3> [args...]
+      sidehatch bg start [--id <job_id>] [--profile <id>] [--timeout <sec>] [--step "<label>=<exec> <args...>"] [<executable> <args...>]
+      sidehatch bg status <job_id> [--tail-lines <N>] [--json]
+      sidehatch bg wait <job_id> [--timeout <sec>] [--tail-lines <N>] [--json]
+      sidehatch bg list [--json]
+      sidehatch bg cancel <job_id> [--tail-lines <N>] [--json]
       sidehatch wait [--mode all|any] [--fail-fast] [--timeout <sec>] [--heartbeat <sec>] [--tail-lines <N>] [--json] --cmd "<label>=<cmd>" [--cmd ...]
       sidehatch policy propose --reason "<why>" --file <proposal.json>
       sidehatch reload [--wait-idle <sec>] [--force] [--json]
@@ -193,6 +198,395 @@ private func parsePingPID(_ stdout: String) -> Int32? {
     if let n = obj["oldPID"] as? Int32 { return n }
     if let n = obj["oldPID"] as? Int { return Int32(n) }
     return nil
+}
+
+/// POSIX-style quote/escape tokenizer for `sidehatch bg start --step "<label>=<executable> <arg1> ..."`
+/// so multi-step detached pipelines can be declared cleanly without invoking `/bin/sh` or bypassing `CapabilityProfile`.
+private func tokenizeCommandWords(_ input: String) throws -> [String] {
+    var tokens: [String] = []
+    var current = ""
+    var inToken = false
+    var inSingle = false
+    var inDouble = false
+    var escaped = false
+    var tokenWasQuoted = false
+    let home = PathUtils.realUserHome()
+
+    func flushToken() {
+        guard inToken else { return }
+        if !tokenWasQuoted && (current == "~" || current.hasPrefix("~/")) {
+            current = PathUtils.expandTilde(current, homeDir: home)
+        }
+        tokens.append(current)
+        current = ""
+        inToken = false
+        tokenWasQuoted = false
+    }
+
+    for ch in input {
+        if escaped {
+            current.append(ch)
+            escaped = false
+            inToken = true
+            continue
+        }
+        if inSingle {
+            if ch == "'" {
+                inSingle = false
+            } else {
+                current.append(ch)
+            }
+            continue
+        }
+        if inDouble {
+            if ch == "\"" {
+                inDouble = false
+            } else if ch == "\\" {
+                escaped = true
+            } else {
+                current.append(ch)
+            }
+            continue
+        }
+        if ch == "\\" {
+            escaped = true
+            inToken = true
+            continue
+        }
+        if ch == "'" {
+            inSingle = true
+            inToken = true
+            tokenWasQuoted = true
+            continue
+        }
+        if ch == "\"" {
+            inDouble = true
+            inToken = true
+            tokenWasQuoted = true
+            continue
+        }
+        if ch.isWhitespace {
+            flushToken()
+            continue
+        }
+        inToken = true
+        current.append(ch)
+    }
+
+    if escaped || inSingle || inDouble {
+        throw NSError(domain: "SidehatchCLI", code: 2, userInfo: [NSLocalizedDescriptionKey: "unterminated quote or escape in --step specification"])
+    }
+    flushToken()
+    return tokens
+}
+
+private func formatDetachedJobSummary(_ stdout: String, jsonOut: Bool) {
+    if jsonOut {
+        FileHandle.standardOutput.write(Data(stdout.utf8))
+        return
+    }
+    guard let data = stdout.data(using: .utf8),
+          let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+        FileHandle.standardOutput.write(Data(stdout.utf8))
+        return
+    }
+    if let jobs = obj["jobs"] as? [[String: Any]] {
+        let activeCount = obj["active_count"] as? Int ?? 0
+        print("Detached Background Jobs (active: \(activeCount), total: \(jobs.count)):")
+        if jobs.isEmpty {
+            print("  (none)")
+            return
+        }
+        for j in jobs {
+            let jid = j["job_id"] as? String ?? "?"
+            let st = j["state"] as? String ?? "?"
+            let cur = j["current_step"] as? Int ?? 1
+            let tot = j["total_steps"] as? Int ?? 1
+            let el = j["elapsed_sec"] as? Double ?? 0
+            let logFile = j["log_file"] as? String ?? ""
+            print(String(format: "  - %-28s [%-9s] step=%d/%d elapsed=%.1fs log=%@", (jid as NSString).utf8String!, (st as NSString).utf8String!, cur, tot, el, logFile))
+        }
+        return
+    }
+
+    let jid = obj["job_id"] as? String ?? "?"
+    let st = obj["state"] as? String ?? "?"
+    let cur = obj["current_step"] as? Int ?? 1
+    let tot = obj["total_steps"] as? Int ?? 1
+    let el = obj["elapsed_sec"] as? Double ?? 0
+    let logFile = obj["log_file"] as? String ?? ""
+    let waitExp = (obj["wait_expired"] as? Bool) ?? false
+    let expNote = waitExp ? " (wait window elapsed; job continues running in Sidehatch.app)" : ""
+    print(String(format: "[sidehatch bg] job=%@ state=%@%@ step=%d/%d elapsed=%.1fs log=%@", jid, st, expNote, cur, tot, el, logFile))
+    if let steps = obj["steps"] as? [[String: Any]] {
+        for s in steps {
+            let idx = (s["index"] as? Int ?? 0) + 1
+            let lbl = s["label"] as? String ?? "step-\(idx)"
+            let sst = s["state"] as? String ?? "?"
+            let summ = s["summary"] as? String ?? ""
+            let ecPart = (s["exit_code"] as? Int).map { " exit=\($0)" } ?? ""
+            print("  [\(idx)/\(tot) \(lbl)] \(sst)\(ecPart) — \(summ)")
+        }
+    }
+    if let err = obj["error_excerpt"] as? String, !err.isEmpty {
+        print("  error: \(err)")
+    }
+    if let tail = obj["log_tail"] as? String, !tail.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        print("--- log tail ---")
+        print(tail)
+    }
+}
+
+private func runBgCommand(defaultAction: String?, rest: [String], cwd: String, layout: AirlockLayout) -> Int32 {
+    var args = rest
+    let actionStr: String
+    if let preset = defaultAction {
+        actionStr = preset
+    } else {
+        guard let first = args.first else {
+            fputs("usage: sidehatch bg <start|status|wait|list|cancel> [options]\n", stderr)
+            return 2
+        }
+        if first == "-h" || first == "--help" {
+            printUsage()
+            return 0
+        }
+        actionStr = first
+        args.removeFirst()
+    }
+
+    switch actionStr {
+    case "start", "submit", "run":
+        var jobId: String?
+        var profileId: String?
+        var stepTimeout: Double?
+        var jsonOut = false
+        var explicitStepStrings: [String] = []
+        var i = 0
+        while i < args.count {
+            switch args[i] {
+            case "--id", "--job-id":
+                guard i + 1 < args.count else { fputs("sidehatch bg start: --id requires value\n", stderr); return 2 }
+                jobId = args[i + 1]
+                i += 2
+            case "--profile":
+                guard i + 1 < args.count else { fputs("sidehatch bg start: --profile requires id\n", stderr); return 2 }
+                profileId = args[i + 1]
+                i += 2
+            case "--timeout":
+                guard i + 1 < args.count, let t = Double(args[i + 1]), t > 0 else {
+                    fputs("sidehatch bg start: --timeout requires positive seconds\n", stderr)
+                    return 2
+                }
+                stepTimeout = t
+                i += 2
+            case "--step":
+                guard i + 1 < args.count else { fputs("sidehatch bg start: --step requires \"[label=]<exec> <args...>\"\n", stderr); return 2 }
+                explicitStepStrings.append(args[i + 1])
+                i += 2
+            case "--json":
+                jsonOut = true
+                i += 1
+            case "-h", "--help":
+                print("""
+                usage: sidehatch bg start [--id <job_id>] [--profile <id>] [--timeout <sec>] [--json] <executable> [args...]
+                   or: sidehatch bg start [--id <job_id>] [--timeout <sec>] [--json] --step "<label>=<exec> <args...>" [--step "..."]
+
+                Starts a daemon-owned detached background job inside Sidehatch.app (with macOS anti-sleep assertion
+                and zero client-disconnect kill, surviving AI agent single-turn step limits and client reconnects).
+                """)
+                return 0
+            case "--":
+                i += 1
+                gotoPositional: do {}
+                break
+            default:
+                if args[i].hasPrefix("-") && explicitStepStrings.isEmpty {
+                    fputs("sidehatch bg start: unknown option '\(args[i])' (use `--` before executable if needed)\n", stderr)
+                    return 2
+                }
+                break
+            }
+            if i > 0 && args[i - 1] == "--" { break }
+            if i < args.count && !args[i].hasPrefix("-") { break }
+        }
+
+        var stepSpecs: [DetachedJobStepSpec] = []
+        for (idx, rawStep) in explicitStepStrings.enumerated() {
+            let parsed = parseLabeledWaitSpec(rawStep, fallbackIndex: idx + 1)
+            do {
+                let words = try tokenizeCommandWords(parsed.command)
+                guard let bin = words.first else {
+                    fputs("sidehatch bg start: empty --step command\n", stderr)
+                    return 2
+                }
+                stepSpecs.append(
+                    DetachedJobStepSpec(
+                        label: parsed.label,
+                        exec: ExecRequestPayload(profileId: profileId, executable: bin, args: Array(words.dropFirst())),
+                        timeoutSeconds: stepTimeout
+                    )
+                )
+            } catch {
+                fputs("sidehatch bg start: \(error.localizedDescription)\n", stderr)
+                return 2
+            }
+        }
+
+        if i < args.count {
+            let pos = Array(args[i...])
+            if let bin = pos.first {
+                stepSpecs.append(
+                    DetachedJobStepSpec(
+                        label: "step-\(stepSpecs.count + 1)",
+                        exec: ExecRequestPayload(profileId: profileId, executable: bin, args: Array(pos.dropFirst())),
+                        timeoutSeconds: stepTimeout
+                    )
+                )
+            }
+        }
+
+        guard !stepSpecs.isEmpty else {
+            fputs("sidehatch bg start: specify <executable> [args...] or one or more --step \"<label>=<exec> <args...>\"\n", stderr)
+            return 2
+        }
+
+        let payload = DetachedJobRequestPayload(action: .start, jobId: jobId, steps: stepSpecs)
+        let resp = AirlockClient.send(AirlockRequest(kind: .bg, cwd: cwd, timeoutSeconds: 60, bg: payload), layout: layout)
+        if !resp.stderr.isEmpty {
+            FileHandle.standardError.write(Data(resp.stderr.utf8))
+        }
+        if !resp.stdout.isEmpty {
+            formatDetachedJobSummary(resp.stdout, jsonOut: jsonOut)
+        }
+        return resp.exitCode
+
+    case "status":
+        var jobId: String?
+        var tailLines: Int = 40
+        var jsonOut = false
+        var i = 0
+        while i < args.count {
+            switch args[i] {
+            case "--id", "--job-id":
+                guard i + 1 < args.count else { fputs("sidehatch bg status: --id requires job_id\n", stderr); return 2 }
+                jobId = args[i + 1]; i += 2
+            case "--tail-lines":
+                guard i + 1 < args.count, let n = Int(args[i + 1]), n >= 0 else {
+                    fputs("sidehatch bg status: --tail-lines requires non-negative integer\n", stderr); return 2
+                }
+                tailLines = n; i += 2
+            case "--json":
+                jsonOut = true; i += 1
+            default:
+                if !args[i].hasPrefix("-") && jobId == nil {
+                    jobId = args[i]; i += 1
+                } else {
+                    fputs("sidehatch bg status: unknown option '\(args[i])'\n", stderr); return 2
+                }
+            }
+        }
+        guard let id = jobId else {
+            fputs("usage: sidehatch bg status <job_id> [--tail-lines <N>] [--json]\n", stderr)
+            return 2
+        }
+        let payload = DetachedJobRequestPayload(action: .status, jobId: id, tailLines: tailLines)
+        let resp = AirlockClient.send(AirlockRequest(kind: .bg, cwd: cwd, timeoutSeconds: 15, bg: payload), layout: layout)
+        if !resp.stderr.isEmpty { FileHandle.standardError.write(Data(resp.stderr.utf8)) }
+        if !resp.stdout.isEmpty { formatDetachedJobSummary(resp.stdout, jsonOut: jsonOut) }
+        return resp.exitCode
+
+    case "wait":
+        var jobId: String?
+        var waitTimeout: Double = 3600.0
+        var tailLines: Int = 50
+        var jsonOut = false
+        var i = 0
+        while i < args.count {
+            switch args[i] {
+            case "--id", "--job-id":
+                guard i + 1 < args.count else { fputs("sidehatch bg wait: --id requires job_id\n", stderr); return 2 }
+                jobId = args[i + 1]; i += 2
+            case "--timeout":
+                guard i + 1 < args.count, let t = Double(args[i + 1]), t > 0 else {
+                    fputs("sidehatch bg wait: --timeout requires positive seconds\n", stderr); return 2
+                }
+                waitTimeout = min(ProcessRunner.maxAllowedTimeoutSeconds, t); i += 2
+            case "--tail-lines":
+                guard i + 1 < args.count, let n = Int(args[i + 1]), n >= 0 else {
+                    fputs("sidehatch bg wait: --tail-lines requires non-negative integer\n", stderr); return 2
+                }
+                tailLines = n; i += 2
+            case "--json":
+                jsonOut = true; i += 1
+            default:
+                if !args[i].hasPrefix("-") && jobId == nil {
+                    jobId = args[i]; i += 1
+                } else {
+                    fputs("sidehatch bg wait: unknown option '\(args[i])'\n", stderr); return 2
+                }
+            }
+        }
+        guard let id = jobId else {
+            fputs("usage: sidehatch bg wait <job_id> [--timeout <sec>] [--tail-lines <N>] [--json]\n", stderr)
+            return 2
+        }
+        let payload = DetachedJobRequestPayload(action: .wait, jobId: id, waitTimeoutSeconds: waitTimeout, tailLines: tailLines)
+        let resp = AirlockClient.send(
+            AirlockRequest(kind: .bg, cwd: cwd, timeoutSeconds: waitTimeout + 15.0, bg: payload),
+            layout: layout
+        )
+        if !resp.stderr.isEmpty { FileHandle.standardError.write(Data(resp.stderr.utf8)) }
+        if !resp.stdout.isEmpty { formatDetachedJobSummary(resp.stdout, jsonOut: jsonOut) }
+        return resp.exitCode
+
+    case "list", "ls":
+        let jsonOut = args.contains("--json")
+        let payload = DetachedJobRequestPayload(action: .list)
+        let resp = AirlockClient.send(AirlockRequest(kind: .bg, cwd: cwd, timeoutSeconds: 15, bg: payload), layout: layout)
+        if !resp.stderr.isEmpty { FileHandle.standardError.write(Data(resp.stderr.utf8)) }
+        if !resp.stdout.isEmpty { formatDetachedJobSummary(resp.stdout, jsonOut: jsonOut) }
+        return resp.exitCode
+
+    case "cancel", "kill", "stop":
+        var jobId: String?
+        var tailLines: Int = 30
+        var jsonOut = false
+        var i = 0
+        while i < args.count {
+            switch args[i] {
+            case "--id", "--job-id":
+                guard i + 1 < args.count else { fputs("sidehatch bg cancel: --id requires job_id\n", stderr); return 2 }
+                jobId = args[i + 1]; i += 2
+            case "--tail-lines":
+                guard i + 1 < args.count, let n = Int(args[i + 1]), n >= 0 else {
+                    fputs("sidehatch bg cancel: --tail-lines requires non-negative integer\n", stderr); return 2
+                }
+                tailLines = n; i += 2
+            case "--json":
+                jsonOut = true; i += 1
+            default:
+                if !args[i].hasPrefix("-") && jobId == nil {
+                    jobId = args[i]; i += 1
+                } else {
+                    fputs("sidehatch bg cancel: unknown option '\(args[i])'\n", stderr); return 2
+                }
+            }
+        }
+        guard let id = jobId else {
+            fputs("usage: sidehatch bg cancel <job_id> [--tail-lines <N>] [--json]\n", stderr)
+            return 2
+        }
+        let payload = DetachedJobRequestPayload(action: .cancel, jobId: id, tailLines: tailLines)
+        let resp = AirlockClient.send(AirlockRequest(kind: .bg, cwd: cwd, timeoutSeconds: 20, bg: payload), layout: layout)
+        if !resp.stderr.isEmpty { FileHandle.standardError.write(Data(resp.stderr.utf8)) }
+        if !resp.stdout.isEmpty { formatDetachedJobSummary(resp.stdout, jsonOut: jsonOut) }
+        return resp.exitCode
+
+    default:
+        fputs("sidehatch bg: unknown action '\(actionStr)' (expected start|status|wait|list|cancel)\n", stderr)
+        return 2
+    }
 }
 
 private final class WaitJobSlot: @unchecked Sendable {
@@ -344,6 +738,10 @@ private func runWaitCommand(rest: [String], cwd: String, layout: AirlockLayout) 
         fputs("sidehatch wait: provide at least one --cmd \"<label>=<command>\"\n", stderr)
         return 2
     }
+
+    let powerGuard = PowerAssertionManager()
+    powerGuard.retain(reason: "sidehatch wait active multi-job supervisor")
+    defer { powerGuard.release() }
 
     let selfPID = ProcessInfo.processInfo.processIdentifier
     let startedAt = Date()
@@ -885,7 +1283,9 @@ private func runDirectCLI(args: [String], layout: AirlockLayout) -> Int32 {
         }
         if let data = resp.stdout.data(using: .utf8),
            let manifest = try? JSONDecoder().decode(PublicManifest.self, from: data) {
-            print("Sidehatch Status: \(manifest.masterActive ? "ACTIVE" : "PAUSED") (PID \(manifest.daemonPID)) | Write Valve: \(manifest.writeValve)")
+            let bgSuffix = manifest.activeBackgroundJobs > 0 ? " | Detached Jobs: \(manifest.activeBackgroundJobs)" : ""
+            let sleepSuffix = manifest.sleepAssertionActive ? " | Anti-Sleep: ON" : ""
+            print("Sidehatch Status: \(manifest.masterActive ? "ACTIVE" : "PAUSED") (PID \(manifest.daemonPID)) | Write Valve: \(manifest.writeValve)\(bgSuffix)\(sleepSuffix)")
             print("Env Shim Script : source \(manifest.envScriptPath)")
             print("Profiles (\(manifest.profiles.count)):")
             for p in manifest.profiles {
@@ -999,6 +1399,19 @@ private func runDirectCLI(args: [String], layout: AirlockLayout) -> Int32 {
         )
         return emitAndReturn(sendWithLiveTerminalStreaming(req, layout: layout))
 
+    case "bg":
+        return runBgCommand(defaultAction: nil, rest: rest, cwd: cwd, layout: layout)
+    case "bg-start":
+        return runBgCommand(defaultAction: "start", rest: rest, cwd: cwd, layout: layout)
+    case "bg-status":
+        return runBgCommand(defaultAction: "status", rest: rest, cwd: cwd, layout: layout)
+    case "bg-wait":
+        return runBgCommand(defaultAction: "wait", rest: rest, cwd: cwd, layout: layout)
+    case "bg-list":
+        return runBgCommand(defaultAction: "list", rest: rest, cwd: cwd, layout: layout)
+    case "bg-cancel":
+        return runBgCommand(defaultAction: "cancel", rest: rest, cwd: cwd, layout: layout)
+
     case "wait", "watch":
         return runWaitCommand(rest: rest, cwd: cwd, layout: layout)
 
@@ -1071,8 +1484,9 @@ private func runDirectCLI(args: [String], layout: AirlockLayout) -> Int32 {
             maxIdleSeconds: maxAgeHours * 3600.0,
             removeLegacyUnprefixedNow: true
         )
+        let prunedJobs = DetachedJobManager(layout: layout).pruneCompletedJobs(maxAgeSeconds: maxAgeHours * 3600.0)
         let mib = Double(res.reclaimedBytes) / (1024.0 * 1024.0)
-        print(String(format: "Removed %d stale git-relay repo(s), reclaimed %.2f MiB.", res.removedCount, mib))
+        print(String(format: "Removed %d stale git-relay repo(s) (%.2f MiB) and %d completed bg job record(s).", res.removedCount, mib, prunedJobs))
         return 0
 
     default:

@@ -275,6 +275,8 @@ public struct PublicManifest: Codable, Equatable, Sendable {
     public var daemonPID: Int32
     public var masterActive: Bool
     public var writeValve: String
+    public var activeBackgroundJobs: Int
+    public var sleepAssertionActive: Bool
     public var shimsDirectory: String
     public var binDirectory: String
     public var envScriptPath: String
@@ -286,6 +288,8 @@ public struct PublicManifest: Codable, Equatable, Sendable {
         daemonPID: Int32,
         masterActive: Bool,
         writeValve: String,
+        activeBackgroundJobs: Int = 0,
+        sleepAssertionActive: Bool = false,
         shimsDirectory: String,
         binDirectory: String,
         envScriptPath: String,
@@ -296,10 +300,33 @@ public struct PublicManifest: Codable, Equatable, Sendable {
         self.daemonPID = daemonPID
         self.masterActive = masterActive
         self.writeValve = writeValve
+        self.activeBackgroundJobs = activeBackgroundJobs
+        self.sleepAssertionActive = sleepAssertionActive
         self.shimsDirectory = shimsDirectory
         self.binDirectory = binDirectory
         self.envScriptPath = envScriptPath
         self.profiles = profiles
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case version, updatedAt, daemonPID, masterActive, writeValve
+        case activeBackgroundJobs, sleepAssertionActive
+        case shimsDirectory, binDirectory, envScriptPath, profiles
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.version = try c.decodeIfPresent(Int.self, forKey: .version) ?? 3
+        self.updatedAt = try c.decodeIfPresent(TimeInterval.self, forKey: .updatedAt) ?? 0
+        self.daemonPID = try c.decode(Int32.self, forKey: .daemonPID)
+        self.masterActive = try c.decode(Bool.self, forKey: .masterActive)
+        self.writeValve = try c.decode(String.self, forKey: .writeValve)
+        self.activeBackgroundJobs = try c.decodeIfPresent(Int.self, forKey: .activeBackgroundJobs) ?? 0
+        self.sleepAssertionActive = try c.decodeIfPresent(Bool.self, forKey: .sleepAssertionActive) ?? false
+        self.shimsDirectory = try c.decode(String.self, forKey: .shimsDirectory)
+        self.binDirectory = try c.decode(String.self, forKey: .binDirectory)
+        self.envScriptPath = try c.decode(String.self, forKey: .envScriptPath)
+        self.profiles = try c.decodeIfPresent([PublicProfileSummary].self, forKey: .profiles) ?? []
     }
 }
 
@@ -309,8 +336,51 @@ public enum AirlockRequestKind: String, Codable, Sendable {
     case git
     case http
     case exec
+    case bg
     case propose
     case reload
+}
+
+public enum DetachedJobAction: String, Codable, Sendable {
+    case start
+    case status
+    case wait
+    case list
+    case cancel
+}
+
+public struct DetachedJobStepSpec: Codable, Equatable, Sendable {
+    public var label: String?
+    public var exec: ExecRequestPayload
+    public var timeoutSeconds: Double?
+
+    public init(label: String? = nil, exec: ExecRequestPayload, timeoutSeconds: Double? = nil) {
+        self.label = label
+        self.exec = exec
+        self.timeoutSeconds = timeoutSeconds
+    }
+}
+
+public struct DetachedJobRequestPayload: Codable, Equatable, Sendable {
+    public var action: DetachedJobAction
+    public var jobId: String?
+    public var steps: [DetachedJobStepSpec]?
+    public var waitTimeoutSeconds: Double?
+    public var tailLines: Int?
+
+    public init(
+        action: DetachedJobAction,
+        jobId: String? = nil,
+        steps: [DetachedJobStepSpec]? = nil,
+        waitTimeoutSeconds: Double? = nil,
+        tailLines: Int? = nil
+    ) {
+        self.action = action
+        self.jobId = jobId
+        self.steps = steps
+        self.waitTimeoutSeconds = waitTimeoutSeconds
+        self.tailLines = tailLines
+    }
 }
 
 public struct ReloadRequestPayload: Codable, Equatable, Sendable {
@@ -370,6 +440,7 @@ public struct AirlockRequest: Codable, Equatable, Sendable {
     public var gitArgs: [String]?
     public var http: HTTPRequestPayload?
     public var exec: ExecRequestPayload?
+    public var bg: DetachedJobRequestPayload?
     public var proposal: PolicyProposal?
     public var reload: ReloadRequestPayload?
 
@@ -381,6 +452,7 @@ public struct AirlockRequest: Codable, Equatable, Sendable {
         gitArgs: [String]? = nil,
         http: HTTPRequestPayload? = nil,
         exec: ExecRequestPayload? = nil,
+        bg: DetachedJobRequestPayload? = nil,
         proposal: PolicyProposal? = nil,
         reload: ReloadRequestPayload? = nil
     ) {
@@ -391,12 +463,13 @@ public struct AirlockRequest: Codable, Equatable, Sendable {
         self.gitArgs = gitArgs
         self.http = http
         self.exec = exec
+        self.bg = bg
         self.proposal = proposal
         self.reload = reload
     }
 
     enum CodingKeys: String, CodingKey {
-        case kind, cwd, timeoutSeconds, streamOutput, gitArgs, http, exec, proposal, reload
+        case kind, cwd, timeoutSeconds, streamOutput, gitArgs, http, exec, bg, proposal, reload
     }
 
     public init(from decoder: Decoder) throws {
@@ -408,12 +481,13 @@ public struct AirlockRequest: Codable, Equatable, Sendable {
         self.gitArgs = try c.decodeIfPresent([String].self, forKey: .gitArgs)
         self.http = try c.decodeIfPresent(HTTPRequestPayload.self, forKey: .http)
         self.exec = try c.decodeIfPresent(ExecRequestPayload.self, forKey: .exec)
+        self.bg = try c.decodeIfPresent(DetachedJobRequestPayload.self, forKey: .bg)
         self.proposal = try c.decodeIfPresent(PolicyProposal.self, forKey: .proposal)
         self.reload = try c.decodeIfPresent(ReloadRequestPayload.self, forKey: .reload)
     }
 }
 
-public struct AirlockResponse: Codable, Equatable, Sendable {
+public struct AirlockResponse: Codable, Equatable, Sendable, Error {
     public var ok: Bool
     public var exitCode: Int32
     public var stdout: String
