@@ -16,8 +16,9 @@ public enum IconRenderer {
     /// - `readOnly`: crisp 100% outlined porthole ring with single inward arrow (`->`)
     /// - `readWrite`: high-contrast solid filled porthole badge with knocked-out bidirectional arrows (`<->`)
     /// - `busy`: dual-arc orbital porthole spinner with active center beacon
+    /// - `keepAwakeActive`: crisp top-right Keep-Awake (Caffeine) indicator pip with clear halo knockout
     @MainActor
-    public static func menuBarIcon(mode: MenuIconMode) -> NSImage {
+    public static func menuBarIcon(mode: MenuIconMode, keepAwakeActive: Bool = false) -> NSImage {
         let size = NSSize(width: 18, height: 18)
         let img = NSImage(size: size, flipped: false) { _ in
             guard let ctx = NSGraphicsContext.current?.cgContext else { return false }
@@ -32,7 +33,6 @@ public enum IconRenderer {
 
             switch mode {
             case .paused:
-                // Dimmed hollow circular porthole + port-side hinge + closed horizontal hatch seam
                 let hinge = NSBezierPath(roundedRect: NSRect(x: 1.2, y: 7.3, width: 2.0, height: 3.4), xRadius: 0.9, yRadius: 0.9)
                 hinge.fill()
 
@@ -48,7 +48,6 @@ public enum IconRenderer {
                 seam.stroke()
 
             case .readOnly:
-                // Outlined circular porthole + port-side hinge + single crisp inward arrow
                 let hinge = NSBezierPath(roundedRect: NSRect(x: 1.1, y: 7.2, width: 2.1, height: 3.6), xRadius: 0.95, yRadius: 0.95)
                 hinge.fill()
 
@@ -68,7 +67,6 @@ public enum IconRenderer {
                 arrow.stroke()
 
             case .readWrite:
-                // Solid filled porthole badge with clean knocked-out bidirectional slipstream arrows
                 let hinge = NSBezierPath(roundedRect: NSRect(x: 0.9, y: 7.0, width: 2.3, height: 4.0), xRadius: 1.0, yRadius: 1.0)
                 hinge.fill()
 
@@ -81,7 +79,6 @@ public enum IconRenderer {
                 ctx.setLineJoin(.round)
                 ctx.setLineWidth(1.55)
 
-                // Top right-flowing chevron cutout (centered on center.x = 9.5)
                 ctx.move(to: CGPoint(x: 6.2, y: 10.85))
                 ctx.addLine(to: CGPoint(x: 12.7, y: 10.85))
                 ctx.move(to: CGPoint(x: 10.8, y: 12.45))
@@ -89,7 +86,6 @@ public enum IconRenderer {
                 ctx.addLine(to: CGPoint(x: 10.8, y: 9.25))
                 ctx.strokePath()
 
-                // Bottom left-flowing chevron cutout (centered on center.x = 9.5)
                 ctx.move(to: CGPoint(x: 12.8, y: 7.15))
                 ctx.addLine(to: CGPoint(x: 6.3, y: 7.15))
                 ctx.move(to: CGPoint(x: 8.2, y: 8.75))
@@ -99,7 +95,6 @@ public enum IconRenderer {
                 ctx.restoreGState()
 
             case .busy:
-                // Dual orbital porthole arcs + glowing center beacon
                 let hinge = NSBezierPath(roundedRect: NSRect(x: 1.1, y: 7.2, width: 2.1, height: 3.6), xRadius: 0.95, yRadius: 0.95)
                 hinge.fill()
 
@@ -113,6 +108,16 @@ public enum IconRenderer {
 
                 let beacon = NSBezierPath(ovalIn: NSRect(x: center.x - 2.3, y: center.y - 2.3, width: 4.6, height: 4.6))
                 beacon.fill()
+            }
+
+            if keepAwakeActive {
+                let pipCenter = CGPoint(x: 15.1, y: 14.9)
+                ctx.saveGState()
+                ctx.setBlendMode(.clear)
+                ctx.fillEllipse(in: CGRect(x: pipCenter.x - 2.9, y: pipCenter.y - 2.9, width: 5.8, height: 5.8))
+                ctx.restoreGState()
+                NSColor.black.setFill()
+                ctx.fillEllipse(in: CGRect(x: pipCenter.x - 1.95, y: pipCenter.y - 1.95, width: 3.9, height: 3.9))
             }
             return true
         }
@@ -135,13 +140,11 @@ public enum IconRenderer {
         ctx.setShouldAntialias(true)
         let colorSpace = CGColorSpaceCreateDeviceRGB()
 
-        // macOS HIG squircle inset (~80.5% of canvas)
         let pad = s * 0.098
         let box = CGRect(x: pad, y: pad, width: s - pad * 2, height: s - pad * 2)
         let radius = box.width * 0.225
         let squircle = CGPath(roundedRect: box, cornerWidth: radius, cornerHeight: radius, transform: nil)
 
-        // Outer ambient drop shadow
         ctx.saveGState()
         ctx.setShadow(
             offset: CGSize(width: 0, height: -s * 0.02),
@@ -153,7 +156,6 @@ public enum IconRenderer {
         ctx.fillPath()
         ctx.restoreGState()
 
-        // Deep obsidian-sapphire hull background
         ctx.saveGState()
         ctx.addPath(squircle)
         ctx.clip()
@@ -172,7 +174,6 @@ public enum IconRenderer {
             )
         }
 
-        // Subtle top hull rim sheen
         let sheenColors = [
             CGColor(red: 0.38, green: 0.68, blue: 0.95, alpha: 0.16),
             CGColor(red: 0.38, green: 0.68, blue: 0.95, alpha: 0.0)
@@ -189,7 +190,6 @@ public enum IconRenderer {
         let center = CGPoint(x: s * 0.515, y: s * 0.50)
         let portholeR = s * 0.272
 
-        // Deep glass viewport fill inside porthole
         let viewportRect = CGRect(
             x: center.x - portholeR,
             y: center.y - portholeR,
@@ -213,7 +213,6 @@ public enum IconRenderer {
             )
         }
 
-        // Smooth center horizon radial glow (startRadius: 0 — zero center pinhole!)
         let glowColors = [
             CGColor(red: 0.16, green: 0.78, blue: 0.95, alpha: 0.26),
             CGColor(red: 0.12, green: 0.82, blue: 0.64, alpha: 0.10),
@@ -230,7 +229,6 @@ public enum IconRenderer {
             )
         }
 
-        // Subtle instrument horizon gridTicks inside glass
         ctx.setStrokeColor(CGColor(red: 0.55, green: 0.82, blue: 0.98, alpha: 0.14))
         ctx.setLineWidth(s * 0.005)
         for deg in stride(from: 0.0, to: 360.0, by: 45.0) {
@@ -243,7 +241,6 @@ public enum IconRenderer {
         ctx.strokePath()
         ctx.restoreGState()
 
-        // Port-side machined airlock hinge lugs
         let hingeW = s * 0.064
         let hingeH = s * 0.086
         let hingeX = center.x - portholeR - hingeW * 0.52
@@ -255,7 +252,6 @@ public enum IconRenderer {
             ctx.fillPath()
         }
 
-        // Brushed metallic circular porthole bezel ring
         ctx.saveGState()
         ctx.setShadow(
             offset: CGSize(width: 0, height: -s * 0.008),
@@ -267,18 +263,15 @@ public enum IconRenderer {
         ctx.strokeEllipse(in: viewportRect)
         ctx.restoreGState()
 
-        // Fine inner titanium rim accent
         let innerRim = viewportRect.insetBy(dx: s * 0.021, dy: s * 0.021)
         ctx.setStrokeColor(CGColor(red: 0.30, green: 0.78, blue: 0.96, alpha: 0.35))
         ctx.setLineWidth(s * 0.005)
         ctx.strokeEllipse(in: innerRim)
 
-        // Luminous bidirectional slipstream arrows inside porthole
         ctx.setLineCap(.round)
         ctx.setLineJoin(.round)
         ctx.setLineWidth(s * 0.041)
 
-        // Upper electric-cyan arrow (->)
         let topY = center.y + s * 0.064
         ctx.saveGState()
         ctx.setShadow(
@@ -295,7 +288,6 @@ public enum IconRenderer {
         ctx.strokePath()
         ctx.restoreGState()
 
-        // Lower emerald-mint arrow (<-)
         let botY = center.y - s * 0.064
         ctx.saveGState()
         ctx.setShadow(
@@ -312,9 +304,8 @@ public enum IconRenderer {
         ctx.strokePath()
         ctx.restoreGState()
 
-        ctx.restoreGState() // end squircle clip
+        ctx.restoreGState()
 
-        // Crisp outer squircle glass specular border
         ctx.addPath(squircle)
         ctx.setStrokeColor(CGColor(red: 0.78, green: 0.90, blue: 1.0, alpha: 0.18))
         ctx.setLineWidth(s * 0.008)

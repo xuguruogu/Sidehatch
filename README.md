@@ -8,11 +8,11 @@ Modern macOS AI agents (Gemini Desktop, Codex CLI, Claude, Cursor) run local com
 
 ## Key Features
 
-- **Caffeine-Style Menu-Bar Control (`LSUIElement`) & Automatic Anti-Sleep Assertion**:
-  - Lives quietly in the macOS status bar with no Dock clutter and a bespoke geometric **Sidehatch Porthole Aperture** icon (`->` Read-Only, `<->` Read + Write, dimmed diagonal bar when Paused).
-  - **Automatic macOS Idle-Sleep Prevention (`IOPMAssertion` + `ProcessInfo` Activity)**: Automatically acquires a reference-counted macOS idle-system-sleep prevention assertion whenever any foreground request or detached background job is running, preventing Mac sleep and client stream disconnects during 30–90 minute CI, build, or rollout pipelines while consuming `0%` power overhead when idle.
-  - **Right-click** opens the native **Preferences** window (`⌘,`); **Option-click (`⌥` + Click)** toggles `Active` vs. `Paused` (or switch to Classic Caffeine click mode where Left-click toggles On/Off and Right-click opens the menu).
-  - **Persistent Runtime & Write Access Modes**: Remembers your chosen Write Access state (`Read-Only`, `15 Minutes`, `1 Hour`, or `Allow Writes Indefinitely`) and `Active`/`Paused` state across app restarts and macOS reboots.
+- **Built-In Keep Mac Awake (Full `Caffeine.app` Replacement) & Automatic Task Anti-Sleep**:
+  - Lives quietly in the macOS status bar (`LSUIElement`, zero Dock clutter) with a bespoke geometric **Sidehatch Porthole Aperture** icon (`->` Read-Only, `<->` Read + Write, dimmed diagonal bar when Paused, plus a crisp top-right indicator pip and countdown badge `☕30m` when Keep-Awake is active).
+  - **Standalone Keep-Awake Modes (`sidehatch awake` / Menu Bar / `⌘-Click`)**: Directly manages macOS `IOKit` `PreventUserIdleSystemSleep` and `PreventUserIdleDisplaySleep` power assertions (`Auto Only`, `30m`, `1h`, `2h`, `4h`, or `Indefinitely`) so you can uninstall `Caffeine.app`. **`⌘-Click`** on the status bar icon toggles Keep-Awake immediately (or enable **Caffeine Replacement** click mode in Preferences so **Left-click** toggles Keep-Awake and **Right-click** opens the menu).
+  - **Automatic Active-Task Anti-Sleep (`0%` Idle Overhead)**: Even when manual Keep-Awake is set to `Auto Only`, Sidehatch automatically holds a reference-counted idle-system-sleep assertion whenever any foreground request or detached `sidehatch bg` pipeline is running, preventing Mac sleep and client stream disconnects during 30–90 minute CI, build, or rollout runs.
+  - **Persistent Runtime, Keep-Awake & Write Access Modes**: Remembers your chosen Write Access state (`Read-Only`, `15 Minutes`, `1 Hour`, or `Allow Writes Indefinitely`), Keep-Awake mode, and `Active`/`Paused` state across app restarts and macOS reboots.
 - **Daemon-Owned Detached Background Pipelines (`sidehatch bg`)**:
   - Supervises single- or multi-step whitelisted jobs (`sidehatch bg start` / `status` / `wait` / `list` / `cancel`) directly inside `Sidehatch.app` with `watchClientPID = nil`, upfront `CapabilityProfile` + Write Valve authorization on every `--step`, per-step `DomainFenceProxy` sandboxing, fail-fast progression, and crash-safe `status.json` + `output.log` under `~/.agents/sidehatch/airlock/jobs/<job_id>/`.
   - Completely immune to AI agent single-turn step-limit cutoffs or client reconnects: disconnecting from `sidehatch bg wait` detaches only the watcher without killing the running pipeline.
@@ -62,10 +62,18 @@ git push -u origin feat/my-change
 python3 "$HOME/.agents/skills/my-ci-skill/scripts/poll_ci.py" --build 123
 ```
 
-### 2. Daemon-Owned Detached Background Jobs & Direct CLI
+### 2. Keep Mac Awake (Caffeine), Detached Background Jobs & Direct CLI
 
 ```bash
 sidehatch status
+
+# Built-in Keep Mac Awake (Caffeine replacement: System + Display or System-only)
+sidehatch awake on                  # Keep Mac & Display awake indefinitely
+sidehatch awake on --minutes 60     # Keep Mac awake for 1 hour
+sidehatch awake toggle              # Instant toggle (same as ⌘-Click on menu bar icon)
+sidehatch awake off                 # Return to Auto-Only (prevents sleep while tasks run)
+
+# Daemon-owned detached multi-stage background pipeline
 sidehatch bg start --id my-release \
   --step "ci=python3 $HOME/.agents/skills/devops/scripts/poll_ci.py --build 123" \
   --step "deploy=python3 $HOME/.agents/skills/deploy/scripts/rollout.py --apply"

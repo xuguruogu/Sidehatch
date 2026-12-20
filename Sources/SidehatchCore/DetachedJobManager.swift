@@ -2,74 +2,140 @@ import Darwin
 import Foundation
 import IOKit.pwr_mgt
 
-/// Reference-counted macOS idle-sleep prevention guard (`IOPMAssertion` + `ProcessInfo` activity token).
-/// Holds an assertion strictly while Sidehatch has >= 1 in-flight foreground request or detached background job,
-/// preventing Mac sleep / network stream drops during long CI, PatchBuild, or P6N rollouts with 0% idle overhead.
+/// Native macOS Caffeine / Keep-Awake & Active-Task power assertion manager (`IOKit.pwr_mgt` + `ProcessInfo`).
+/// Replaces standalone `Caffeine.app`: supports both automatic idle-system-sleep prevention during active tasks
+/// and manual/timed Keep-Awake (preventing system sleep and optionally display sleep), with 0% idle overhead.
 public final class PowerAssertionManager: @unchecked Sendable {
     private let lock = NSLock()
-    private var activeCount: Int = 0
-    private var iopmAssertionID: IOPMAssertionID = IOPMAssertionID(0)
-    private var hasIOPMAssertion: Bool = false
+    private var taskRetainCount: Int = 0
+    private var manualSystemAwake: Bool = false
+    private var manualDisplayAwake: Bool = false
+    private var autoPreventOnTasks: Bool = true
+
+    private var systemAssertionID: IOPMAssertionID = IOPMAssertionID(0)
+    private var hasSystemAssertion: Bool = false
+    private var displayAssertionID: IOPMAssertionID = IOPMAssertionID(0)
+    private var hasDisplayAssertion: Bool = false
     private var activityToken: NSObjectProtocol?
 
     public init() {}
 
     deinit {
         lock.lock()
-        releaseLocked()
+        releaseAllLocked()
         lock.unlock()
     }
 
     public var isHeld: Bool {
         lock.lock()
         defer { lock.unlock() }
-        return activeCount > 0 && (hasIOPMAssertion || activityToken != nil)
+        let wantsSys = manualSystemAwake || (autoPreventOnTasks && taskRetainCount > 0)
+        return wantsSys && (hasSystemAssertion || activityToken != nil)
+    }
+
+    public var isDisplaySleepPrevented: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return manualDisplayAwake && (hasDisplayAssertion || activityToken != nil)
     }
 
     public var retainCountValue: Int {
         lock.lock()
         defer { lock.unlock() }
-        return activeCount
+        return taskRetainCount
     }
 
     public func retain(reason: String = "Sidehatch active build/release task") {
         lock.lock()
         defer { lock.unlock() }
-        activeCount += 1
-        guard activeCount == 1 else { return }
-
-        var aid = IOPMAssertionID(0)
-        let kr = IOPMAssertionCreateWithName(
-            kIOPMAssertionTypePreventUserIdleSystemSleep as CFString,
-            IOPMAssertionLevel(kIOPMAssertionLevelOn),
-            reason as CFString,
-            &aid
-        )
-        if kr == kIOReturnSuccess {
-            iopmAssertionID = aid
-            hasIOPMAssertion = true
-        }
-        activityToken = ProcessInfo.processInfo.beginActivity(
-            options: [.suddenTerminationDisabled, .userInitiated],
-            reason: reason
-        )
+        taskRetainCount += 1
+        reconcileAssertionsLocked(reason: reason)
     }
 
     public func release() {
         lock.lock()
         defer { lock.unlock() }
-        guard activeCount > 0 else { return }
-        activeCount -= 1
-        if activeCount == 0 {
-            releaseLocked()
+        if taskRetainCount > 0 {
+            taskRetainCount -= 1
+        }
+        reconcileAssertionsLocked(reason: "Sidehatch Keep-Awake")
+    }
+
+    public func configureKeepAwake(
+        manualAwake: Bool,
+        preventDisplaySleep: Bool,
+        preventDuringTasks: Bool,
+        reason: String = "Sidehatch Keep-Awake (Caffeine)"
+    ) {
+        lock.lock()
+        defer { lock.unlock() }
+        manualSystemAwake = manualAwake
+        manualDisplayAwake = manualAwake && preventDisplaySleep
+        autoPreventOnTasks = preventDuringTasks
+        reconcileAssertionsLocked(reason: reason)
+    }
+
+    private func reconcileAssertionsLocked(reason: String) {
+        let wantSystem = manualSystemAwake || (autoPreventOnTasks && taskRetainCount > 0)
+        let wantDisplay = manualDisplayAwake
+
+        if wantSystem && !hasSystemAssertion {
+            var aid = IOPMAssertionID(0)
+            let kr = IOPMAssertionCreateWithName(
+                kIOPMAssertionTypePreventUserIdleSystemSleep as CFString,
+                IOPMAssertionLevel(kIOPMAssertionLevelOn),
+                reason as CFString,
+                &aid
+            )
+            if kr == kIOReturnSuccess {
+                systemAssertionID = aid
+                hasSystemAssertion = true
+            }
+        } else if !wantSystem && hasSystemAssertion {
+            IOPMAssertionRelease(systemAssertionID)
+            systemAssertionID = IOPMAssertionID(0)
+            hasSystemAssertion = false
+        }
+
+        if wantDisplay && !hasDisplayAssertion {
+            var did = IOPMAssertionID(0)
+            let kr = IOPMAssertionCreateWithName(
+                kIOPMAssertionTypePreventUserIdleDisplaySleep as CFString,
+                IOPMAssertionLevel(kIOPMAssertionLevelOn),
+                reason as CFString,
+                &did
+            )
+            if kr == kIOReturnSuccess {
+                displayAssertionID = did
+                hasDisplayAssertion = true
+            }
+        } else if !wantDisplay && hasDisplayAssertion {
+            IOPMAssertionRelease(displayAssertionID)
+            displayAssertionID = IOPMAssertionID(0)
+            hasDisplayAssertion = false
+        }
+
+        if (wantSystem || wantDisplay) && activityToken == nil {
+            activityToken = ProcessInfo.processInfo.beginActivity(
+                options: [.suddenTerminationDisabled, .userInitiated],
+                reason: reason
+            )
+        } else if !wantSystem && !wantDisplay, let token = activityToken {
+            ProcessInfo.processInfo.endActivity(token)
+            activityToken = nil
         }
     }
 
-    private func releaseLocked() {
-        if hasIOPMAssertion {
-            IOPMAssertionRelease(iopmAssertionID)
-            iopmAssertionID = IOPMAssertionID(0)
-            hasIOPMAssertion = false
+    private func releaseAllLocked() {
+        if hasDisplayAssertion {
+            IOPMAssertionRelease(displayAssertionID)
+            displayAssertionID = IOPMAssertionID(0)
+            hasDisplayAssertion = false
+        }
+        if hasSystemAssertion {
+            IOPMAssertionRelease(systemAssertionID)
+            systemAssertionID = IOPMAssertionID(0)
+            hasSystemAssertion = false
         }
         if let token = activityToken {
             ProcessInfo.processInfo.endActivity(token)

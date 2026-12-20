@@ -1056,6 +1056,79 @@ func testDetachedBackgroundJobsSurviveClientDisconnectAndHoldPowerAssertion() th
     print("[PASS] testDetachedBackgroundJobsSurviveClientDisconnectAndHoldPowerAssertion")
 }
 
+func testKeepAwakeCaffeineModesAndPersistence() throws {
+    let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("sidehatch-awake-\(UUID().uuidString)", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+    let layout = AirlockLayout(baseDir: tmpDir)
+    try layout.ensureDirectories()
+    let store = SealedPolicyStore(fileURL: tmpDir.appendingPathComponent("sealed.json"), secretBackend: InMemorySecretBackend())
+
+    do {
+        let engine = try ExecutionEngine(policyStore: store, layout: layout)
+        let server = AirlockServer(layout: layout, handlerWithRequestID: { req, reqID in
+            engine.handle(req, reqID: reqID)
+        })
+        try server.start()
+        defer { server.stop() }
+
+        check(engine.keepAwake == .off && !engine.isHoldingSleepAssertion, "initial keepAwake must be off")
+
+        // 1. Turn on indefinite Keep-Awake (System + Display default)
+        let onResp = AirlockClient.send(
+            AirlockRequest(kind: .awake, timeoutSeconds: 5, awake: AwakeRequestPayload(action: .on)),
+            layout: layout
+        )
+        check(onResp.ok && onResp.stdout.contains("\"indefinite\""), "awake on must enable indefinite mode: \(onResp.stdout)")
+        check(engine.keepAwake == .indefinite, "engine.keepAwake == .indefinite")
+        check(engine.isHoldingSleepAssertion && engine.isHoldingDisplaySleepAssertion, "both system and display assertions held")
+
+        // 2. Switch to --system-only while keeping indefinite awake active
+        let sysOnlyResp = AirlockClient.send(
+            AirlockRequest(kind: .awake, timeoutSeconds: 5, awake: AwakeRequestPayload(action: .status, preventDisplaySleep: false)),
+            layout: layout
+        )
+        check(sysOnlyResp.ok, "awake status --system-only succeeded")
+        check(engine.isHoldingSleepAssertion && !engine.isHoldingDisplaySleepAssertion, "system assertion held while display assertion released")
+
+        // 3. Toggle turns active Keep-Awake off; second toggle turns indefinite back on (with display re-enabled)
+        let toggleOff = AirlockClient.send(
+            AirlockRequest(kind: .awake, timeoutSeconds: 5, awake: AwakeRequestPayload(action: .toggle, preventDisplaySleep: true)),
+            layout: layout
+        )
+        check(toggleOff.ok && engine.keepAwake == .off && !engine.isHoldingSleepAssertion, "first toggle turns Keep-Awake off")
+
+        let toggleOn = AirlockClient.send(
+            AirlockRequest(kind: .awake, timeoutSeconds: 5, awake: AwakeRequestPayload(action: .toggle)),
+            layout: layout
+        )
+        check(toggleOn.ok && engine.keepAwake == .indefinite && engine.isHoldingDisplaySleepAssertion, "second toggle restores indefinite Keep-Awake with display assertion")
+
+        // 4. Persist Caffeine Replacement left-click mode & indefinite Keep-Awake across daemon restart
+        try engine.updatePersistentPolicy { data in
+            data.menuBarClickMode = .toggleKeepAwake
+        }
+    }
+
+    do {
+        let restored = try ExecutionEngine(policyStore: store, layout: layout)
+        check(restored.keepAwake == .indefinite && restored.isHoldingSleepAssertion && restored.isHoldingDisplaySleepAssertion,
+              "indefinite Keep-Awake must restore across ExecutionEngine restart")
+        check(restored.currentPolicySnapshot().menuBarClickMode == .toggleKeepAwake,
+              "menuBarClickMode == .toggleKeepAwake must persist across restart")
+
+        // 5. Timed Keep-Awake auto-expires cleanly and releases power assertion
+        _ = restored.handle(
+            AirlockRequest(kind: .awake, timeoutSeconds: 5, awake: AwakeRequestPayload(action: .on, durationSeconds: 0.35))
+        )
+        check(restored.keepAwake.isActive() && restored.isHoldingSleepAssertion, "timed Keep-Awake active immediately")
+        Thread.sleep(forTimeInterval: 0.55)
+        check(restored.keepAwake == .off && !restored.isHoldingSleepAssertion && !restored.isHoldingDisplaySleepAssertion,
+              "timed Keep-Awake must auto-expire and release assertions")
+    }
+    print("[PASS] testKeepAwakeCaffeineModesAndPersistence")
+}
+
 do {
     testHostMatcherAndGitURLParsing()
     testGitFlagAllowlist()
@@ -1073,7 +1146,8 @@ do {
     testToolPathPrecedenceErrorExcerptAndGitRetryClassification()
     try testLongWaitTimeoutInferenceAndZeroPollClientDisconnect()
     try testDetachedBackgroundJobsSurviveClientDisconnectAndHoldPowerAssertion()
-    print("ALL 16 SIDEHATCH TEST SUITES PASSED")
+    try testKeepAwakeCaffeineModesAndPersistence()
+    print("ALL 17 SIDEHATCH TEST SUITES PASSED")
 } catch {
     fputs("FAIL: uncaught error: \(error)\n", stderr)
     exit(1)

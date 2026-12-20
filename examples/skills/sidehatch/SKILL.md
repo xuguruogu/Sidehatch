@@ -1,6 +1,6 @@
 ---
 name: sidehatch
-description: Route whitelisted network operations (Git remote fetch/pull/push, authenticated REST API calls, and domain-fenced CLI/Python skills) through the local Sidehatch macOS menu-bar airlock without unlocking full sandbox network access, supervise daemon-owned detached background pipelines (`sidehatch bg`) with automatic macOS anti-sleep assertions, and autonomously test/install/hot-reload Sidehatch itself (`sidehatch self-update` / `sidehatch reload`). Use whenever running Git remote commands, calling registered internal/external APIs, executing network- or Docker-dependent skill scripts, running multi-stage background pipelines across AI turn boundaries, updating Sidehatch, or proposing a new domain/service capability for human approval.
+description: Route whitelisted network operations (Git remote fetch/pull/push, authenticated REST API calls, and domain-fenced CLI/Python skills) through the local Sidehatch macOS menu-bar airlock without unlocking full sandbox network access, control built-in Keep Mac Awake / Caffeine sleep prevention (`sidehatch awake`), supervise daemon-owned detached background pipelines (`sidehatch bg`) across AI turn boundaries, and autonomously test/install/hot-reload Sidehatch itself (`sidehatch self-update` / `sidehatch reload`). Use whenever running Git remote commands, calling registered internal/external APIs, executing network- or Docker-dependent skill scripts, keeping the Mac awake, running multi-stage background pipelines, updating Sidehatch, or proposing a new domain/service capability for human approval.
 ---
 
 # Sidehatch Capability Airlock
@@ -12,7 +12,8 @@ Sidehatch is a macOS menu-bar capability broker (`~/Applications/Sidehatch.app`)
 - Running remote Git operations (`git fetch`, `git pull`, `git push`, `git ls-remote`, `git clone`, `git submodule update`) against approved Git hosts
 - Calling authenticated HTTPS APIs or downloading build artifacts where credentials live in Sidehatch's encrypted Host Vault
 - Running third-party or local Skill scripts (`python3 ...` or CLI tools) whose directories or executables are registered in Sidehatch
-- Launching daemon-owned detached multi-step background jobs (`sidehatch bg start` / `status` / `wait` / `list` / `cancel`) that survive AI agent single-turn step-limit cutoffs and client disconnects while holding a macOS anti-sleep power assertion (`IOPMAssertion` + `ProcessInfo` activity)
+- Controlling macOS idle system & display sleep prevention (`sidehatch awake on|off|toggle|status` / `sidehatch caffeine`, replacing `Caffeine.app` directly inside `Sidehatch.app`)
+- Launching daemon-owned detached multi-step background jobs (`sidehatch bg start` / `status` / `wait` / `list` / `cancel`) that survive AI agent single-turn step-limit cutoffs and client disconnects while automatically holding a macOS anti-sleep power assertion (`IOPMAssertion` + `ProcessInfo` activity)
 - Autonomously testing, installing, and hot-reloading `Sidehatch.app` after modifying Sidehatch's source code (`sidehatch self-update` / `sidehatch reload`)
 - Onboarding a new service or domain by submitting a structured policy proposal (`sidehatch policy propose`) for human approval in the native macOS UI
 
@@ -35,8 +36,15 @@ Sidehatch is a macOS menu-bar capability broker (`~/Applications/Sidehatch.app`)
 # 1. Load transparent PATH shims (git, python3, registered CLIs)
 source "$HOME/.agents/sidehatch/env.sh"
 
-# 2. Check live daemon status, detached background jobs, anti-sleep lock, and enabled profiles
+# 2. Check live daemon status, Keep-Awake state, detached background jobs, and enabled profiles
 sidehatch status
+
+# 2b. Built-in Keep Mac Awake (Caffeine replacement: System + Display or --system-only)
+sidehatch awake status
+sidehatch awake on                  # Keep Mac & Display awake indefinitely
+sidehatch awake on --minutes 60     # Keep Mac awake for 60 minutes
+sidehatch awake toggle              # Toggle indefinite Keep-Awake (same as ⌘-Click menu bar)
+sidehatch awake off                 # Auto-Only (prevents sleep automatically while tasks run)
 
 # 3. Authenticated secret-blind HTTPS call or artifact download
 sidehatch http <profile-id> GET projects

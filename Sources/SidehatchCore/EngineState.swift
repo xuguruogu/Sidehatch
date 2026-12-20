@@ -42,6 +42,8 @@ public final class ExecutionEngine: @unchecked Sendable {
     var ephemeralProfiles: [CapabilityProfile] = []
     var _masterActive: Bool
     var _writeValve: WriteValveState
+    var _keepAwake: KeepAwakeState
+    var _keepAwakeExpiryWorkItem: DispatchWorkItem?
     var _activeRequestsCount: Int = 0
     var _reloadScheduled: Bool = false
     var _recentAudits: [AuditEntry] = []
@@ -72,9 +74,17 @@ public final class ExecutionEngine: @unchecked Sendable {
             self._writeValve = .locked
         }
 
+        self._keepAwake = KeepAwakeState.fromPersisted(
+            mode: loaded.persistedKeepAwakeMode,
+            until: loaded.persistedKeepAwakeUntil
+        )
+
         Self.sanitizeAuditLogFileIfNeeded(at: layout.auditLogURL)
         self._recentAudits = Self.loadHistoricalAudits(from: layout.auditLogURL, limit: Self.maxInMemoryAudits)
         Self.hydratePreviouslyApprovedHintsIfNeeded(policyStore: policyStore, layout: layout)
+
+        self.syncPowerAssertionFromCurrentState()
+        self.scheduleKeepAwakeExpiryIfNeeded()
     }
 
     private static func hydratePreviouslyApprovedHintsIfNeeded(policyStore: SealedPolicyStore, layout: AirlockLayout) {
@@ -195,6 +205,85 @@ public final class ExecutionEngine: @unchecked Sendable {
         }
     }
 
+    public var keepAwake: KeepAwakeState {
+        get {
+            var didExpire = false
+            stateLock.lock()
+            if case .timed(let until) = _keepAwake, Date() >= until {
+                _keepAwake = .off
+                policyData.persistedKeepAwakeMode = "off"
+                policyData.persistedKeepAwakeUntil = nil
+                try? policyStore.save(policyData)
+                didExpire = true
+            }
+            let cur = _keepAwake
+            stateLock.unlock()
+            if didExpire {
+                syncPowerAssertionFromCurrentState()
+            }
+            return cur
+        }
+        set {
+            stateLock.lock()
+            _keepAwake = newValue
+            let rep = newValue.persistedRepresentation()
+            policyData.persistedKeepAwakeMode = rep.mode
+            policyData.persistedKeepAwakeUntil = rep.until
+            try? policyStore.save(policyData)
+            stateLock.unlock()
+            syncPowerAssertionFromCurrentState()
+            scheduleKeepAwakeExpiryIfNeeded()
+            publishManifestAndNotify()
+        }
+    }
+
+    public func toggleKeepAwakeIndefinite() {
+        if keepAwake.isActive() {
+            keepAwake = .off
+        } else {
+            keepAwake = .indefinite
+        }
+    }
+
+    private func syncPowerAssertionFromCurrentState() {
+        stateLock.lock()
+        if case .timed(let until) = _keepAwake, Date() >= until {
+            _keepAwake = .off
+            policyData.persistedKeepAwakeMode = "off"
+            policyData.persistedKeepAwakeUntil = nil
+            try? policyStore.save(policyData)
+        }
+        let awakeActive = _keepAwake.isActive()
+        let preventDisplay = policyData.keepAwakePreventDisplaySleep
+        let preventTasks = policyData.preventSleepDuringTasks
+        stateLock.unlock()
+
+        powerAssertion.configureKeepAwake(
+            manualAwake: awakeActive,
+            preventDisplaySleep: preventDisplay,
+            preventDuringTasks: preventTasks
+        )
+    }
+
+    private func scheduleKeepAwakeExpiryIfNeeded() {
+        stateLock.lock()
+        _keepAwakeExpiryWorkItem?.cancel()
+        _keepAwakeExpiryWorkItem = nil
+        guard case .timed(let until) = _keepAwake else {
+            stateLock.unlock()
+            return
+        }
+        let delay = max(0.05, until.timeIntervalSinceNow + 0.05)
+        let item = DispatchWorkItem { [weak self] in
+            guard let self = self else { return }
+            _ = self.keepAwake
+            self.publishManifestAndNotify()
+        }
+        _keepAwakeExpiryWorkItem = item
+        stateLock.unlock()
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + delay, execute: item)
+    }
+
     public var activeRequestsCount: Int {
         stateLock.lock(); defer { stateLock.unlock() }; return _activeRequestsCount
     }
@@ -204,7 +293,13 @@ public final class ExecutionEngine: @unchecked Sendable {
     }
 
     public var isHoldingSleepAssertion: Bool {
-        powerAssertion.isHeld
+        _ = keepAwake
+        return powerAssertion.isHeld
+    }
+
+    public var isHoldingDisplaySleepAssertion: Bool {
+        _ = keepAwake
+        return powerAssertion.isDisplaySleepPrevented
     }
 
     public var recentAudits: [AuditEntry] {
@@ -235,20 +330,30 @@ public final class ExecutionEngine: @unchecked Sendable {
 
     public func updatePersistentPolicy(_ transform: (inout PolicyStoreData) -> Void) throws {
         stateLock.lock()
+        let prevClassic = policyData.classicCaffeineClick
+        let prevMode = policyData.menuBarClickMode
         var updated = policyData
         transform(&updated)
+        if updated.menuBarClickMode != prevMode {
+            updated.classicCaffeineClick = (updated.menuBarClickMode == .toggleAirlock)
+        } else if updated.classicCaffeineClick != prevClassic {
+            updated.menuBarClickMode = updated.classicCaffeineClick ? .toggleAirlock : .standardMenu
+        }
         try policyStore.save(updated)
         policyData = updated
         stateLock.unlock()
+        syncPowerAssertionFromCurrentState()
         publishManifestAndNotify()
     }
 
     public func publishManifestAndNotify() {
         let snapshot = currentPolicySnapshot()
+        let curAwake = keepAwake
         try? ShimManager.syncManifestAndShims(
             policy: snapshot,
             masterActive: masterActive,
             writeValve: writeValve,
+            keepAwake: curAwake,
             activeBackgroundJobs: detachedJobs.activeJobsCount,
             sleepAssertionActive: powerAssertion.isHeld,
             layout: layout,
@@ -333,6 +438,53 @@ public final class ExecutionEngine: @unchecked Sendable {
         )
     }
 
+    private func handleAwake(_ payload: AwakeRequestPayload) -> AirlockResponse {
+        if payload.preventDisplaySleep != nil || payload.preventSleepDuringTasks != nil {
+            try? updatePersistentPolicy { store in
+                if let disp = payload.preventDisplaySleep {
+                    store.keepAwakePreventDisplaySleep = disp
+                }
+                if let duringTasks = payload.preventSleepDuringTasks {
+                    store.preventSleepDuringTasks = duringTasks
+                }
+            }
+        }
+
+        switch payload.action {
+        case .status:
+            break
+        case .on:
+            if let dur = payload.durationSeconds, dur > 0 {
+                keepAwake = .timed(until: Date().addingTimeInterval(dur))
+            } else {
+                keepAwake = .indefinite
+            }
+        case .off:
+            keepAwake = .off
+        case .toggle:
+            toggleKeepAwakeIndefinite()
+        }
+
+        let cur = keepAwake
+        let snap = currentPolicySnapshot()
+        var respObj: [String: Any] = [
+            "ok": true,
+            "keep_awake": cur.manifestLabel(),
+            "is_manual_awake": cur.isActive(),
+            "prevent_display_sleep": snap.keepAwakePreventDisplaySleep,
+            "prevent_sleep_during_tasks": snap.preventSleepDuringTasks,
+            "system_sleep_assertion_held": isHoldingSleepAssertion,
+            "display_sleep_assertion_held": isHoldingDisplaySleepAssertion,
+            "active_requests": activeRequestsCount,
+            "active_background_jobs": detachedJobs.activeJobsCount
+        ]
+        if case .timed(let until) = cur {
+            respObj["remaining_seconds"] = max(0, Int(until.timeIntervalSinceNow))
+        }
+        let data = (try? JSONSerialization.data(withJSONObject: respObj, options: [.prettyPrinted, .sortedKeys])) ?? Data()
+        return AirlockResponse(ok: true, exitCode: 0, stdout: (String(data: data, encoding: .utf8) ?? "{}") + "\n")
+    }
+
     public func handle(_ request: AirlockRequest, reqID: String? = nil) -> AirlockResponse {
         let clientPID: pid_t? = {
             guard let id = reqID else { return nil }
@@ -343,11 +495,13 @@ public final class ExecutionEngine: @unchecked Sendable {
 
         switch request.kind {
         case .ping:
+            let curAwake = keepAwake
             let payload: [String: Any] = [
                 "status": "ok",
                 "pid": ProcessInfo.processInfo.processIdentifier,
                 "masterActive": masterActive,
                 "writeValve": writeValve.manifestLabel(),
+                "keepAwake": curAwake.manifestLabel(),
                 "activeBackgroundJobs": detachedJobs.activeJobsCount,
                 "sleepAssertionActive": powerAssertion.isHeld
             ]
@@ -356,11 +510,15 @@ public final class ExecutionEngine: @unchecked Sendable {
 
         case .status:
             let snap = currentPolicySnapshot()
+            let curAwake = keepAwake
             let summaries = snap.profiles.map { PublicProfileSummary(from: $0, homeDir: PathUtils.realUserHome()) }
             let manifest = PublicManifest(
                 daemonPID: ProcessInfo.processInfo.processIdentifier,
                 masterActive: masterActive,
                 writeValve: writeValve.manifestLabel(),
+                keepAwake: curAwake.manifestLabel(),
+                keepAwakePreventDisplaySleep: snap.keepAwakePreventDisplaySleep,
+                preventSleepDuringTasks: snap.preventSleepDuringTasks,
                 activeBackgroundJobs: detachedJobs.activeJobsCount,
                 sleepAssertionActive: powerAssertion.isHeld,
                 shimsDirectory: layout.shimsDir.path,
@@ -372,6 +530,9 @@ public final class ExecutionEngine: @unchecked Sendable {
             enc.outputFormatting = [.prettyPrinted, .sortedKeys]
             let out = (try? enc.encode(manifest)).flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
             return AirlockResponse(ok: true, exitCode: 0, stdout: out + "\n")
+
+        case .awake:
+            return handleAwake(request.awake ?? AwakeRequestPayload(action: .status))
 
         case .propose:
             guard let proposal = request.proposal else {
@@ -649,7 +810,7 @@ public final class ExecutionEngine: @unchecked Sendable {
                 recordAudit(AuditEntry(profileId: ids, tier: .write, allowed: true, durationMs: elapsed, summary: "proposal (read-only): \(proposal.reason)", exitCode: 0))
                 return AirlockResponse(ok: true, exitCode: 0, stdout: "{\"status\":\"approved_read_only\"}\n")
             } catch {
-                return AirlockResponse(ok: false, exitCode: 1, stderr: "Failed to save policy: \(error)\n")
+                return AirlockResponse(ok: false, exitCode: 1, stderr: "Sidehatch: Failed to save policy: \(error)\n")
             }
 
         case .approveAndSave(let secrets):
@@ -666,7 +827,7 @@ public final class ExecutionEngine: @unchecked Sendable {
                 recordAudit(AuditEntry(profileId: ids, tier: .write, allowed: true, durationMs: elapsed, summary: "proposal (saved): \(proposal.reason)", exitCode: 0))
                 return AirlockResponse(ok: true, exitCode: 0, stdout: "{\"status\":\"approved\"}\n")
             } catch {
-                return AirlockResponse(ok: false, exitCode: 1, stderr: "Failed to save policy: \(error)\n")
+                return AirlockResponse(ok: false, exitCode: 1, stderr: "Sidehatch: Failed to save policy: \(error)\n")
             }
         }
     }

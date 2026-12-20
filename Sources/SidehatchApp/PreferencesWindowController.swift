@@ -51,12 +51,21 @@ public final class PreferencesWindowController: NSWindowController, NSToolbarDel
         target: nil,
         action: nil
     )
+    private let keepAwakeSegment = NSSegmentedControl(
+        labels: ["Auto / Off", "30 Minutes", "1 Hour", "2 Hours", "Indefinite"],
+        trackingMode: .selectOne,
+        target: nil,
+        action: nil
+    )
+    private let preventDisplaySleepCheck = NSButton(checkboxWithTitle: "Prevent Display Sleep too when Keep-Awake is ON", target: nil, action: nil)
+    private let preventSleepDuringTasksCheck = NSButton(checkboxWithTitle: "Auto-prevent Mac sleep while Sidehatch tasks or background pipelines run", target: nil, action: nil)
 
     private let launchAtLoginCheck = NSButton(checkboxWithTitle: "Launch Sidehatch automatically at macOS Login", target: nil, action: nil)
     private let rememberWriteCheck = NSButton(checkboxWithTitle: "Remember Write Access Mode across app restarts & reboots", target: nil, action: nil)
     private let promptLockedWriteCheck = NSButton(checkboxWithTitle: "Show one-click approval popup when a Write hits Read-Only mode", target: nil, action: nil)
-    private let standardClickRadio = NSButton(radioButtonWithTitle: "Standard: Left-click opens Menu · Right-click opens Preferences · ⌥-click pauses", target: nil, action: nil)
-    private let caffeineClickRadio = NSButton(radioButtonWithTitle: "Classic Caffeine: Left-click toggles Active/Paused · Right-click opens Menu", target: nil, action: nil)
+    private let standardClickRadio = NSButton(radioButtonWithTitle: "Standard: Left-click opens Menu · Right-click opens Preferences · ⌘-click toggles Keep-Awake", target: nil, action: nil)
+    private let keepAwakeClickRadio = NSButton(radioButtonWithTitle: "Caffeine Replacement: Left-click toggles Keep Mac Awake · Right-click opens Menu · ⌥-click pauses", target: nil, action: nil)
+    private let airlockClickRadio = NSButton(radioButtonWithTitle: "Airlock Toggle: Left-click toggles Airlock Active/Paused · Right-click opens Menu", target: nil, action: nil)
     private let envCommandField = NSTextField(labelWithString: "")
     private var copyEnvButton: NSButton!
 
@@ -77,12 +86,12 @@ public final class PreferencesWindowController: NSWindowController, NSToolbarDel
         self.onOpenAuditLog = onOpenAuditLog
 
         let win = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 720, height: 470),
+            contentRect: NSRect(x: 0, y: 0, width: 740, height: 590),
             styleMask: [.titled, .closable, .miniaturizable],
             backing: .buffered,
             defer: false
         )
-        win.setContentSize(NSSize(width: 720, height: 450))
+        win.setContentSize(NSSize(width: 740, height: 575))
         win.title = PreferencesPaneID.general.title
         win.toolbarStyle = .preference
         win.backgroundColor = .windowBackgroundColor
@@ -177,6 +186,7 @@ public final class PreferencesWindowController: NSWindowController, NSToolbarDel
         let snap = engine.currentPolicySnapshot()
         let active = engine.masterActive
         let valve = engine.writeValve
+        let awake = engine.keepAwake
 
         masterSwitch.state = active ? .on : .off
         if active {
@@ -206,11 +216,30 @@ public final class PreferencesWindowController: NSWindowController, NSToolbarDel
                 : "Paused (will resume in Read + Write mode)."
         }
 
+        switch awake {
+        case .off:
+            keepAwakeSegment.selectedSegment = 0
+        case .timed(let until):
+            let remMins = max(1, Int(ceil(until.timeIntervalSinceNow / 60)))
+            if remMins <= 35 {
+                keepAwakeSegment.selectedSegment = 1
+            } else if remMins <= 75 {
+                keepAwakeSegment.selectedSegment = 2
+            } else {
+                keepAwakeSegment.selectedSegment = 3
+            }
+        case .indefinite:
+            keepAwakeSegment.selectedSegment = 4
+        }
+        preventDisplaySleepCheck.state = snap.keepAwakePreventDisplaySleep ? .on : .off
+        preventSleepDuringTasksCheck.state = snap.preventSleepDuringTasks ? .on : .off
+
         launchAtLoginCheck.state = (SMAppService.mainApp.status == .enabled) ? .on : .off
         rememberWriteCheck.state = snap.rememberWriteModeAcrossRestarts ? .on : .off
         promptLockedWriteCheck.state = snap.promptOnLockedWrite ? .on : .off
-        standardClickRadio.state = snap.classicCaffeineClick ? .off : .on
-        caffeineClickRadio.state = snap.classicCaffeineClick ? .on : .off
+        standardClickRadio.state = (snap.menuBarClickMode == .standardMenu) ? .on : .off
+        keepAwakeClickRadio.state = (snap.menuBarClickMode == .toggleKeepAwake) ? .on : .off
+        airlockClickRadio.state = (snap.menuBarClickMode == .toggleAirlock) ? .on : .off
 
         let rawEnvPath = engine.layout.envScriptURL.path
         let home = PathUtils.realUserHome()
@@ -252,16 +281,16 @@ public final class PreferencesWindowController: NSWindowController, NSToolbarDel
         let inner = NSStackView()
         inner.orientation = .vertical
         inner.alignment = .leading
-        inner.spacing = 10
+        inner.spacing = 9
         inner.translatesAutoresizingMaskIntoConstraints = false
         box.contentView?.addSubview(inner)
 
         if let cv = box.contentView {
             NSLayoutConstraint.activate([
-                inner.topAnchor.constraint(equalTo: cv.topAnchor, constant: 14),
+                inner.topAnchor.constraint(equalTo: cv.topAnchor, constant: 12),
                 inner.leadingAnchor.constraint(equalTo: cv.leadingAnchor, constant: 16),
                 inner.trailingAnchor.constraint(equalTo: cv.trailingAnchor, constant: -16),
-                inner.bottomAnchor.constraint(equalTo: cv.bottomAnchor, constant: -14)
+                inner.bottomAnchor.constraint(equalTo: cv.bottomAnchor, constant: -12)
             ])
         }
         return (box, inner)
@@ -274,7 +303,7 @@ public final class PreferencesWindowController: NSWindowController, NSToolbarDel
         let outer = NSStackView()
         outer.orientation = .vertical
         outer.alignment = .leading
-        outer.spacing = 14
+        outer.spacing = 12
         outer.translatesAutoresizingMaskIntoConstraints = false
 
         // Card 1: Live Status & Write Access Valve
@@ -326,7 +355,37 @@ public final class PreferencesWindowController: NSWindowController, NSToolbarDel
         liveStack.addArrangedSubview(writeRow)
         topRow.widthAnchor.constraint(equalTo: liveStack.widthAnchor).isActive = true
 
-        // Card 2: Startup, Persistence & Click Ergonomics
+        // Card 2: Built-in Keep Mac Awake (Caffeine Replacement)
+        let (awakeCard, awakeStack) = makeSectionCard()
+        let awakeHeader = NSTextField(labelWithString: "Built-In Keep Mac Awake (Caffeine Replacement)")
+        awakeHeader.font = NSFont.systemFont(ofSize: 12, weight: .semibold)
+        awakeHeader.textColor = .secondaryLabelColor
+        awakeStack.addArrangedSubview(awakeHeader)
+
+        let awakeRow = NSStackView()
+        awakeRow.orientation = .horizontal
+        awakeRow.alignment = .centerY
+        awakeRow.spacing = 10
+        let awakeLabel = NSTextField(labelWithString: "Keep Awake:")
+        awakeLabel.font = NSFont.systemFont(ofSize: 12.5, weight: .medium)
+        awakeLabel.textColor = .secondaryLabelColor
+
+        keepAwakeSegment.target = self
+        keepAwakeSegment.action = #selector(handleKeepAwakeSegmentChanged)
+        keepAwakeSegment.segmentStyle = .rounded
+
+        awakeRow.addArrangedSubview(awakeLabel)
+        awakeRow.addArrangedSubview(keepAwakeSegment)
+        awakeStack.addArrangedSubview(awakeRow)
+
+        preventDisplaySleepCheck.target = self
+        preventDisplaySleepCheck.action = #selector(handleSleepPolicyToggled)
+        preventSleepDuringTasksCheck.target = self
+        preventSleepDuringTasksCheck.action = #selector(handleSleepPolicyToggled)
+        awakeStack.addArrangedSubview(preventDisplaySleepCheck)
+        awakeStack.addArrangedSubview(preventSleepDuringTasksCheck)
+
+        // Card 3: Startup, Persistence & Click Ergonomics
         let (behaviorCard, behaviorStack) = makeSectionCard()
         let behaviorHeader = NSTextField(labelWithString: "Startup, Persistence & Menu-Bar Click")
         behaviorHeader.font = NSFont.systemFont(ofSize: 12, weight: .semibold)
@@ -352,12 +411,15 @@ public final class PreferencesWindowController: NSWindowController, NSToolbarDel
 
         standardClickRadio.target = self
         standardClickRadio.action = #selector(handleClickModeChanged(_:))
-        caffeineClickRadio.target = self
-        caffeineClickRadio.action = #selector(handleClickModeChanged(_:))
+        keepAwakeClickRadio.target = self
+        keepAwakeClickRadio.action = #selector(handleClickModeChanged(_:))
+        airlockClickRadio.target = self
+        airlockClickRadio.action = #selector(handleClickModeChanged(_:))
         behaviorStack.addArrangedSubview(standardClickRadio)
-        behaviorStack.addArrangedSubview(caffeineClickRadio)
+        behaviorStack.addArrangedSubview(keepAwakeClickRadio)
+        behaviorStack.addArrangedSubview(airlockClickRadio)
 
-        // Card 3: Shell & Agent Integration
+        // Card 4: Shell & Agent Integration
         let (shellCard, shellStack) = makeSectionCard()
         let shellHeader = NSTextField(labelWithString: "Transparent Agent & Shell Shim Setup")
         shellHeader.font = NSFont.systemFont(ofSize: 12, weight: .semibold)
@@ -412,14 +474,14 @@ public final class PreferencesWindowController: NSWindowController, NSToolbarDel
         shellStack.addArrangedSubview(envRow)
         envRow.widthAnchor.constraint(equalTo: shellStack.widthAnchor).isActive = true
 
-        for card in [liveCard, behaviorCard, shellCard] {
+        for card in [liveCard, awakeCard, behaviorCard, shellCard] {
             outer.addArrangedSubview(card)
             card.widthAnchor.constraint(equalTo: outer.widthAnchor).isActive = true
         }
 
         root.addSubview(outer)
         NSLayoutConstraint.activate([
-            outer.topAnchor.constraint(equalTo: root.topAnchor, constant: 18),
+            outer.topAnchor.constraint(equalTo: root.topAnchor, constant: 14),
             outer.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 20),
             outer.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -20)
         ])
@@ -732,6 +794,27 @@ public final class PreferencesWindowController: NSWindowController, NSToolbarDel
         refreshAll()
     }
 
+    @objc private func handleKeepAwakeSegmentChanged() {
+        switch keepAwakeSegment.selectedSegment {
+        case 0: engine.keepAwake = .off
+        case 1: engine.keepAwake = .timed(until: Date().addingTimeInterval(30 * 60))
+        case 2: engine.keepAwake = .timed(until: Date().addingTimeInterval(60 * 60))
+        case 3: engine.keepAwake = .timed(until: Date().addingTimeInterval(120 * 60))
+        default: engine.keepAwake = .indefinite
+        }
+        refreshAll()
+    }
+
+    @objc private func handleSleepPolicyToggled() {
+        let preventDisp = (preventDisplaySleepCheck.state == .on)
+        let preventTasks = (preventSleepDuringTasksCheck.state == .on)
+        try? engine.updatePersistentPolicy { store in
+            store.keepAwakePreventDisplaySleep = preventDisp
+            store.preventSleepDuringTasks = preventTasks
+        }
+        refreshAll()
+    }
+
     @objc private func handleLaunchAtLoginToggled() {
         do {
             if launchAtLoginCheck.state == .on {
@@ -761,9 +844,16 @@ public final class PreferencesWindowController: NSWindowController, NSToolbarDel
     }
 
     @objc private func handleClickModeChanged(_ sender: NSButton) {
-        let classic = (sender === caffeineClickRadio)
+        let mode: MenuBarClickMode
+        if sender === keepAwakeClickRadio {
+            mode = .toggleKeepAwake
+        } else if sender === airlockClickRadio {
+            mode = .toggleAirlock
+        } else {
+            mode = .standardMenu
+        }
         try? engine.updatePersistentPolicy { store in
-            store.classicCaffeineClick = classic
+            store.menuBarClickMode = mode
         }
         refreshAll()
     }

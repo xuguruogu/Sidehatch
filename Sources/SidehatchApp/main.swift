@@ -153,7 +153,14 @@ final class SidehatchAppDelegate: NSObject, NSApplicationDelegate {
         let event = NSApp.currentEvent
         let flags = event?.modifierFlags ?? []
 
-        // Option-Click always toggles Master Active <-> Paused
+        // Command-Click (⌘-Click) always toggles Keep Mac Awake (Caffeine) On <-> Off
+        if flags.contains(.command) {
+            engine.toggleKeepAwakeIndefinite()
+            refreshStatusAppearance()
+            return
+        }
+
+        // Option-Click (⌥-Click) always toggles Airlock Master Active <-> Paused
         if flags.contains(.option) {
             engine.masterActive.toggle()
             refreshStatusAppearance()
@@ -161,20 +168,28 @@ final class SidehatchAppDelegate: NSObject, NSApplicationDelegate {
         }
 
         let isRightClick = (event?.type == .rightMouseUp) || flags.contains(.control)
-        let classicCaffeine = engine.currentPolicySnapshot().classicCaffeineClick
+        let clickMode = engine.currentPolicySnapshot().menuBarClickMode
 
-        if classicCaffeine {
+        switch clickMode {
+        case .standardMenu:
+            if isRightClick {
+                openPreferences()
+            } else {
+                popUpStatusMenu()
+            }
+        case .toggleKeepAwake:
+            if isRightClick {
+                popUpStatusMenu()
+            } else {
+                engine.toggleKeepAwakeIndefinite()
+                refreshStatusAppearance()
+            }
+        case .toggleAirlock:
             if isRightClick {
                 popUpStatusMenu()
             } else {
                 engine.masterActive.toggle()
                 refreshStatusAppearance()
-            }
-        } else {
-            if isRightClick {
-                openPreferences()
-            } else {
-                popUpStatusMenu()
             }
         }
     }
@@ -198,14 +213,16 @@ final class SidehatchAppDelegate: NSObject, NSApplicationDelegate {
 
     private func refreshStatusAppearance() {
         guard let button = statusItem?.button else { return }
+        let snap = engine.currentPolicySnapshot()
         let active = engine.masterActive
         let valve = engine.writeValve
+        let awake = engine.keepAwake
         let inflight = engine.activeRequestsCount
         let bgCount = engine.activeBackgroundJobsCount
         let sleepHeld = engine.isHoldingSleepAssertion
 
         let iconMode: MenuIconMode
-        var badgeTitle = ""
+        var badgeParts: [String] = []
         let stateDescription: String
 
         if !active {
@@ -213,11 +230,10 @@ final class SidehatchAppDelegate: NSObject, NSApplicationDelegate {
             stateDescription = "Paused"
         } else if inflight > 0 {
             iconMode = .busy
-            let sleepTag = sleepHeld ? " · Sleep Prevented" : ""
             if bgCount > 0 {
-                stateDescription = "Active (\(inflight) active / \(bgCount) bg\(sleepTag))"
+                stateDescription = "Active (\(inflight) active / \(bgCount) bg)"
             } else {
-                stateDescription = "Active (Processing \(inflight) request\(inflight == 1 ? "" : "s")\(sleepTag))"
+                stateDescription = "Active (Processing \(inflight) request\(inflight == 1 ? "" : "s"))"
             }
         } else {
             switch valve {
@@ -232,7 +248,7 @@ final class SidehatchAppDelegate: NSObject, NSApplicationDelegate {
                 } else {
                     iconMode = .readWrite
                     let mins = max(1, (rem + 59) / 60)
-                    badgeTitle = " \(mins)m"
+                    badgeParts.append("\(mins)m")
                     stateDescription = "Active (Read + Write, \(mins)m left)"
                 }
             case .indefinite:
@@ -241,17 +257,51 @@ final class SidehatchAppDelegate: NSObject, NSApplicationDelegate {
             }
         }
 
-        button.image = IconRenderer.menuBarIcon(mode: iconMode)
-        button.title = badgeTitle
+        let awakeSummary: String
+        switch awake {
+        case .off:
+            if sleepHeld {
+                awakeSummary = "Keep-Awake: Active while tasks run"
+            } else {
+                awakeSummary = snap.preventSleepDuringTasks
+                    ? "Keep-Awake: Auto on active tasks"
+                    : "Keep-Awake: Off"
+            }
+        case .timed(let until):
+            let rem = max(0, Int(until.timeIntervalSinceNow))
+            if rem > 0 {
+                let mins = max(1, (rem + 59) / 60)
+                if badgeParts.isEmpty {
+                    badgeParts.append(mins >= 60 && mins % 60 == 0 ? "☕\(mins / 60)h" : "☕\(mins)m")
+                }
+                let dispNote = snap.keepAwakePreventDisplaySleep ? "System + Display" : "System Only"
+                awakeSummary = "Keep-Awake: ON (\(mins)m left · \(dispNote))"
+            } else {
+                awakeSummary = "Keep-Awake: Off"
+            }
+        case .indefinite:
+            let dispNote = snap.keepAwakePreventDisplaySleep ? "System + Display" : "System Only"
+            awakeSummary = "Keep-Awake: Indefinite (\(dispNote))"
+        }
 
-        let classic = engine.currentPolicySnapshot().classicCaffeineClick
-        let clickHint = classic
-            ? "Left-click: Toggle On/Off · Right-click: Menu"
-            : "Left-click: Menu · Right-click: Preferences · ⌥-click: Pause/Resume"
-        button.toolTip = "Sidehatch — \(stateDescription)\n\(clickHint)"
+        button.image = IconRenderer.menuBarIcon(mode: iconMode, keepAwakeActive: sleepHeld)
+        button.title = badgeParts.isEmpty ? "" : " " + badgeParts.joined(separator: " ")
 
-        // Keep a 5s timer ONLY while a timed write-unlock countdown is active (0% idle CPU otherwise)
-        if case .timed(let until) = valve, until > Date() {
+        let clickHint: String
+        switch snap.menuBarClickMode {
+        case .standardMenu:
+            clickHint = "Left-click: Menu · Right-click: Preferences · ⌘-click: Keep Awake · ⌥-click: Pause"
+        case .toggleKeepAwake:
+            clickHint = "Left-click: Toggle Keep Awake · Right-click: Menu · ⌥-click: Pause Airlock"
+        case .toggleAirlock:
+            clickHint = "Left-click: Toggle Airlock · Right-click: Menu · ⌘-click: Keep Awake"
+        }
+        button.toolTip = "Sidehatch — \(stateDescription)\n\(awakeSummary)\n\(clickHint)"
+
+        // Keep a 5s timer ONLY while a timed write-unlock or timed keep-awake countdown is active (0% idle CPU otherwise)
+        let hasTimedWrite: Bool = { if case .timed(let u) = valve { return u > Date() }; return false }()
+        let hasTimedAwake: Bool = { if case .timed(let u) = awake { return u > Date() }; return false }()
+        if hasTimedWrite || hasTimedAwake {
             if countdownTimer == nil {
                 countdownTimer = Timer.scheduledTimer(withTimeInterval: 5.0, repeats: true) { [weak self] _ in
                     Task { @MainActor in
@@ -270,6 +320,7 @@ final class SidehatchAppDelegate: NSObject, NSApplicationDelegate {
 
         let active = engine.masterActive
         let valve = engine.writeValve
+        let awake = engine.keepAwake
         let snapshot = engine.currentPolicySnapshot()
 
         let headerText: String
@@ -291,12 +342,84 @@ final class SidehatchAppDelegate: NSObject, NSApplicationDelegate {
         statusMenu.addItem(headerItem)
 
         let toggleMaster = NSMenuItem(
-            title: active ? "Pause Sidehatch (⌥-Click)" : "Resume Sidehatch (⌥-Click)",
+            title: active ? "Pause Airlock (⌥-Click)" : "Resume Airlock (⌥-Click)",
             action: #selector(toggleMasterActive),
             keyEquivalent: ""
         )
         toggleMaster.target = self
         statusMenu.addItem(toggleMaster)
+
+        statusMenu.addItem(.separator())
+
+        // Keep Mac Awake (Caffeine) section
+        let awakeHeaderTitle: String = {
+            switch awake {
+            case .off:
+                return engine.isHoldingSleepAssertion
+                    ? "Keep Mac Awake — Active (Task Running)"
+                    : "Keep Mac Awake (Caffeine)"
+            case .timed(let until):
+                let secs = max(0, Int(until.timeIntervalSinceNow))
+                return String(format: "Keep Mac Awake — %dm %02ds left", secs / 60, secs % 60)
+            case .indefinite:
+                return "Keep Mac Awake — Always On"
+            }
+        }()
+        let awakeHeader = NSMenuItem(title: awakeHeaderTitle, action: nil, keyEquivalent: "")
+        awakeHeader.isEnabled = false
+        statusMenu.addItem(awakeHeader)
+
+        let isAwakeOff = !awake.isActive()
+        let isAwakeIndef: Bool = { if case .indefinite = awake { return true }; return false }()
+        let awakeRemMins: Int? = {
+            if case .timed(let u) = awake, u > Date() {
+                return max(1, Int(round(u.timeIntervalSinceNow / 60.0)))
+            }
+            return nil
+        }()
+
+        let awakeOffTitle = snapshot.preventSleepDuringTasks
+            ? "Auto Only (While Tasks Run)"
+            : "Off (Allow Normal Sleep)"
+        let awakeOffItem = NSMenuItem(title: awakeOffTitle, action: #selector(setKeepAwakeOff), keyEquivalent: "")
+        awakeOffItem.target = self
+        awakeOffItem.state = isAwakeOff ? .on : .off
+        statusMenu.addItem(awakeOffItem)
+
+        let presets: [(String, Int, ClosedRange<Int>)] = [
+            ("For 30 Minutes", 30, 1...35),
+            ("For 1 Hour", 60, 36...75),
+            ("For 2 Hours", 120, 76...150),
+            ("For 4 Hours", 240, 151...10000)
+        ]
+        for (title, mins, matchRange) in presets {
+            let item = NSMenuItem(title: title, action: #selector(setKeepAwakeMinutes(_:)), keyEquivalent: "")
+            item.target = self
+            item.tag = mins
+            if let rem = awakeRemMins, matchRange.contains(rem) {
+                item.state = .on
+            }
+            statusMenu.addItem(item)
+        }
+
+        let awakeIndefItem = NSMenuItem(title: "Indefinitely (⌘-Click Icon)", action: #selector(setKeepAwakeIndefinite), keyEquivalent: "")
+        awakeIndefItem.target = self
+        awakeIndefItem.state = isAwakeIndef ? .on : .off
+        statusMenu.addItem(awakeIndefItem)
+
+        let awakeOptsItem = NSMenuItem(title: "Sleep Options", action: nil, keyEquivalent: "")
+        let awakeOptsSub = NSMenu()
+        let displayCheck = NSMenuItem(title: "Also Prevent Display Sleep", action: #selector(togglePreventDisplaySleep), keyEquivalent: "")
+        displayCheck.target = self
+        displayCheck.state = snapshot.keepAwakePreventDisplaySleep ? .on : .off
+        awakeOptsSub.addItem(displayCheck)
+
+        let autoTasksCheck = NSMenuItem(title: "Auto-Prevent Sleep During Active Tasks", action: #selector(togglePreventSleepDuringTasks), keyEquivalent: "")
+        autoTasksCheck.target = self
+        autoTasksCheck.state = snapshot.preventSleepDuringTasks ? .on : .off
+        awakeOptsSub.addItem(autoTasksCheck)
+        awakeOptsItem.submenu = awakeOptsSub
+        statusMenu.addItem(awakeOptsItem)
 
         statusMenu.addItem(.separator())
 
@@ -459,6 +582,36 @@ final class SidehatchAppDelegate: NSObject, NSApplicationDelegate {
         refreshStatusAppearance()
     }
 
+    @objc private func setKeepAwakeOff() {
+        engine.keepAwake = .off
+        refreshStatusAppearance()
+    }
+
+    @objc private func setKeepAwakeMinutes(_ sender: NSMenuItem) {
+        let mins = max(1, sender.tag)
+        engine.keepAwake = .timed(until: Date().addingTimeInterval(Double(mins * 60)))
+        refreshStatusAppearance()
+    }
+
+    @objc private func setKeepAwakeIndefinite() {
+        engine.keepAwake = .indefinite
+        refreshStatusAppearance()
+    }
+
+    @objc private func togglePreventDisplaySleep() {
+        try? engine.updatePersistentPolicy { store in
+            store.keepAwakePreventDisplaySleep.toggle()
+        }
+        refreshStatusAppearance()
+    }
+
+    @objc private func togglePreventSleepDuringTasks() {
+        try? engine.updatePersistentPolicy { store in
+            store.preventSleepDuringTasks.toggle()
+        }
+        refreshStatusAppearance()
+    }
+
     @objc private func setWriteLocked() {
         engine.writeValve = .locked
         refreshStatusAppearance()
@@ -537,7 +690,7 @@ final class SidehatchAppDelegate: NSObject, NSApplicationDelegate {
     @objc private func showAboutPanel() {
         NSApp.activate(ignoringOtherApps: true)
         let credits = NSAttributedString(
-            string: "A Caffeine-style macOS menu-bar capability airlock for AI coding agents.\nZero-socket FIFO IPC · Host Vault secret isolation · Domain-pinned Git & HTTPS.",
+            string: "A macOS menu-bar capability airlock & native Keep-Awake (Caffeine) controller for AI coding agents.\nZero-socket FIFO IPC · Host Vault secret isolation · Domain-pinned Git & HTTPS · Built-in IOKit Keep-Awake.",
             attributes: [
                 .font: NSFont.systemFont(ofSize: 11.5),
                 .foregroundColor: NSColor.secondaryLabelColor

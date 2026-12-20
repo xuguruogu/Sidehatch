@@ -171,6 +171,7 @@ private func printUsage() {
     USAGE:
       sidehatch ping
       sidehatch status [--json]
+      sidehatch awake [status|on|off|toggle] [--minutes <M>|--hours <H>|--seconds <S>] [--display|--system-only] [--auto-tasks on|off] [--json]
       sidehatch git [--timeout <sec>] [-C <repo>] <fetch|pull|push|ls-remote|submodule|clone> [args...]
       sidehatch http <profile-id> <METHOD> <path-or-https-url> [--header K:V] [--data BODY] [--output FILE] [--timeout <sec>]
       sidehatch exec [--profile <id>] [--timeout <sec>] <executable-or-python3> [args...]
@@ -587,6 +588,139 @@ private func runBgCommand(defaultAction: String?, rest: [String], cwd: String, l
         fputs("sidehatch bg: unknown action '\(actionStr)' (expected start|status|wait|list|cancel)\n", stderr)
         return 2
     }
+}
+
+private func formatAwakeSummary(_ stdout: String, jsonOut: Bool) {
+    if jsonOut {
+        FileHandle.standardOutput.write(Data(stdout.utf8))
+        return
+    }
+    guard let data = stdout.data(using: .utf8),
+          let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+        FileHandle.standardOutput.write(Data(stdout.utf8))
+        return
+    }
+    let mode = obj["keep_awake"] as? String ?? "off"
+    let dispOpt = (obj["prevent_display_sleep"] as? Bool) ?? true
+    let autoTasks = (obj["prevent_sleep_during_tasks"] as? Bool) ?? true
+    let sysHeld = (obj["system_sleep_assertion_held"] as? Bool) ?? false
+    let dispHeld = (obj["display_sleep_assertion_held"] as? Bool) ?? false
+    let activeBg = obj["active_background_jobs"] as? Int ?? 0
+    let scope = dispOpt ? "System + Display" : "System Only"
+    print("Keep Mac Awake (Caffeine): \(mode) [scope: \(scope) | auto-on-tasks: \(autoTasks ? "on" : "off")]")
+    print("Active IOKit Assertions  : system=\(sysHeld ? "HELD" : "idle") | display=\(dispHeld ? "HELD" : "idle") | detached_jobs=\(activeBg)")
+}
+
+private func runAwakeCommand(rest: [String], cwd: String, layout: AirlockLayout) -> Int32 {
+    var args = rest
+    var action: AwakeAction = .status
+    if let first = args.first, !first.hasPrefix("-") {
+        switch first.lowercased() {
+        case "status", "show", "info":
+            action = .status
+            args.removeFirst()
+        case "on", "enable", "start", "indefinite":
+            action = .on
+            args.removeFirst()
+        case "off", "disable", "stop", "auto":
+            action = .off
+            args.removeFirst()
+        case "toggle":
+            action = .toggle
+            args.removeFirst()
+        default:
+            fputs("sidehatch awake: unknown action '\(first)' (expected status|on|off|toggle)\n", stderr)
+            return 2
+        }
+    }
+
+    var durationSeconds: Double?
+    var preventDisplay: Bool?
+    var preventDuringTasks: Bool?
+    var jsonOut = false
+    var i = 0
+    while i < args.count {
+        switch args[i] {
+        case "-m", "--minutes":
+            guard i + 1 < args.count, let m = Double(args[i + 1]), m > 0 else {
+                fputs("sidehatch awake: --minutes requires positive number\n", stderr); return 2
+            }
+            durationSeconds = m * 60.0
+            i += 2
+        case "--hours":
+            guard i + 1 < args.count, let h = Double(args[i + 1]), h > 0 else {
+                fputs("sidehatch awake: --hours requires positive number\n", stderr); return 2
+            }
+            durationSeconds = h * 3600.0
+            i += 2
+        case "-s", "--seconds", "--for":
+            guard i + 1 < args.count, let s = Double(args[i + 1]), s > 0 else {
+                fputs("sidehatch awake: --seconds requires positive number\n", stderr); return 2
+            }
+            durationSeconds = s
+            i += 2
+        case "--display":
+            preventDisplay = true
+            i += 1
+        case "--system-only", "--no-display":
+            preventDisplay = false
+            i += 1
+        case "--auto-tasks":
+            guard i + 1 < args.count else {
+                fputs("sidehatch awake: --auto-tasks requires on|off\n", stderr); return 2
+            }
+            let v = args[i + 1].lowercased()
+            if v == "on" || v == "true" || v == "1" {
+                preventDuringTasks = true
+            } else if v == "off" || v == "false" || v == "0" {
+                preventDuringTasks = false
+            } else {
+                fputs("sidehatch awake: --auto-tasks expects on|off\n", stderr); return 2
+            }
+            i += 2
+        case "--json":
+            jsonOut = true
+            i += 1
+        case "-h", "--help":
+            print("""
+            usage: sidehatch awake [status|on|off|toggle] [options]
+               (alias: sidehatch caffeine)
+
+            Built-in Keep Mac Awake (Caffeine replacement) managed directly by Sidehatch.app via IOKit power assertions.
+
+            EXAMPLES:
+              sidehatch awake status
+              sidehatch awake on                        # Keep Mac & Display awake indefinitely
+              sidehatch awake on --minutes 30           # Keep Mac awake for 30 minutes
+              sidehatch awake on --hours 2 --system-only
+              sidehatch awake toggle                    # Toggle indefinite Keep-Awake on/off (same as ⌘-Click menu bar)
+              sidehatch awake off                       # Return to Auto-Only (prevents sleep only while tasks run)
+            """)
+            return 0
+        default:
+            fputs("sidehatch awake: unknown option '\(args[i])'\n", stderr)
+            return 2
+        }
+    }
+
+    if durationSeconds != nil && action == .status {
+        action = .on
+    }
+
+    let payload = AwakeRequestPayload(
+        action: action,
+        durationSeconds: durationSeconds,
+        preventDisplaySleep: preventDisplay,
+        preventSleepDuringTasks: preventDuringTasks
+    )
+    let resp = AirlockClient.send(AirlockRequest(kind: .awake, cwd: cwd, timeoutSeconds: 10, awake: payload), layout: layout)
+    if !resp.stderr.isEmpty {
+        FileHandle.standardError.write(Data(resp.stderr.utf8))
+    }
+    if !resp.stdout.isEmpty {
+        formatAwakeSummary(resp.stdout, jsonOut: jsonOut)
+    }
+    return resp.exitCode
 }
 
 private final class WaitJobSlot: @unchecked Sendable {
@@ -1285,7 +1419,10 @@ private func runDirectCLI(args: [String], layout: AirlockLayout) -> Int32 {
            let manifest = try? JSONDecoder().decode(PublicManifest.self, from: data) {
             let bgSuffix = manifest.activeBackgroundJobs > 0 ? " | Detached Jobs: \(manifest.activeBackgroundJobs)" : ""
             let sleepSuffix = manifest.sleepAssertionActive ? " | Anti-Sleep: ON" : ""
+            let awakeScope = manifest.keepAwakePreventDisplaySleep ? "System+Display" : "System"
+            let autoNote = manifest.preventSleepDuringTasks ? "auto-on-tasks" : "manual-only"
             print("Sidehatch Status: \(manifest.masterActive ? "ACTIVE" : "PAUSED") (PID \(manifest.daemonPID)) | Write Valve: \(manifest.writeValve)\(bgSuffix)\(sleepSuffix)")
+            print("Keep Mac Awake  : \(manifest.keepAwake) (\(awakeScope), \(autoNote))")
             print("Env Shim Script : source \(manifest.envScriptPath)")
             print("Profiles (\(manifest.profiles.count)):")
             for p in manifest.profiles {
@@ -1398,6 +1535,9 @@ private func runDirectCLI(args: [String], layout: AirlockLayout) -> Int32 {
             exec: ExecRequestPayload(profileId: profileId, executable: executable, args: execArgs)
         )
         return emitAndReturn(sendWithLiveTerminalStreaming(req, layout: layout))
+
+    case "awake", "caffeine":
+        return runAwakeCommand(rest: rest, cwd: cwd, layout: layout)
 
     case "bg":
         return runBgCommand(defaultAction: nil, rest: rest, cwd: cwd, layout: layout)

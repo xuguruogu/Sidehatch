@@ -11,6 +11,70 @@ public enum ProfileKind: String, Codable, Sendable {
     case proxiedExec = "proxied-exec"
 }
 
+public enum MenuBarClickMode: String, Codable, Equatable, Sendable {
+    case standardMenu = "standard"
+    case toggleKeepAwake = "keep_awake"
+    case toggleAirlock = "airlock"
+}
+
+public enum KeepAwakeState: Equatable, Sendable {
+    case off
+    case timed(until: Date)
+    case indefinite
+
+    public func isActive(at now: Date = Date()) -> Bool {
+        switch self {
+        case .off:
+            return false
+        case .timed(let until):
+            return now < until
+        case .indefinite:
+            return true
+        }
+    }
+
+    public func manifestLabel(at now: Date = Date()) -> String {
+        switch self {
+        case .off:
+            return "off"
+        case .timed(let until):
+            if now >= until { return "off" }
+            let remaining = Int(until.timeIntervalSince(now))
+            return "awake_for_\(remaining)s"
+        case .indefinite:
+            return "indefinite"
+        }
+    }
+
+    public func persistedRepresentation() -> (mode: String, until: TimeInterval?) {
+        switch self {
+        case .off:
+            return ("off", nil)
+        case .timed(let until):
+            return ("timed", until.timeIntervalSince1970)
+        case .indefinite:
+            return ("indefinite", nil)
+        }
+    }
+
+    public static func fromPersisted(mode: String, until: TimeInterval?, now: Date = Date()) -> KeepAwakeState {
+        switch mode {
+        case "indefinite":
+            return .indefinite
+        case "timed":
+            if let ts = until {
+                let date = Date(timeIntervalSince1970: ts)
+                if date > now {
+                    return .timed(until: date)
+                }
+            }
+            return .off
+        default:
+            return .off
+        }
+    }
+}
+
 public struct AuthHeaderSpec: Codable, Equatable, Sendable {
     public var headerName: String
     public var valueTemplate: String
@@ -102,7 +166,12 @@ public struct PolicyStoreData: Codable, Equatable, Sendable {
     public var persistedWriteMode: String
     public var persistedWriteUntil: TimeInterval?
     public var classicCaffeineClick: Bool
+    public var menuBarClickMode: MenuBarClickMode
     public var promptOnLockedWrite: Bool
+    public var preventSleepDuringTasks: Bool
+    public var keepAwakePreventDisplaySleep: Bool
+    public var persistedKeepAwakeMode: String
+    public var persistedKeepAwakeUntil: TimeInterval?
     public var profiles: [CapabilityProfile]
 
     public init(
@@ -113,7 +182,12 @@ public struct PolicyStoreData: Codable, Equatable, Sendable {
         persistedWriteMode: String = "locked",
         persistedWriteUntil: TimeInterval? = nil,
         classicCaffeineClick: Bool = false,
+        menuBarClickMode: MenuBarClickMode? = nil,
         promptOnLockedWrite: Bool = true,
+        preventSleepDuringTasks: Bool = true,
+        keepAwakePreventDisplaySleep: Bool = true,
+        persistedKeepAwakeMode: String = "off",
+        persistedKeepAwakeUntil: TimeInterval? = nil,
         profiles: [CapabilityProfile] = []
     ) {
         self.version = version
@@ -123,7 +197,12 @@ public struct PolicyStoreData: Codable, Equatable, Sendable {
         self.persistedWriteMode = persistedWriteMode
         self.persistedWriteUntil = persistedWriteUntil
         self.classicCaffeineClick = classicCaffeineClick
+        self.menuBarClickMode = menuBarClickMode ?? (classicCaffeineClick ? .toggleAirlock : .standardMenu)
         self.promptOnLockedWrite = promptOnLockedWrite
+        self.preventSleepDuringTasks = preventSleepDuringTasks
+        self.keepAwakePreventDisplaySleep = keepAwakePreventDisplaySleep
+        self.persistedKeepAwakeMode = persistedKeepAwakeMode
+        self.persistedKeepAwakeUntil = persistedKeepAwakeUntil
         self.profiles = profiles
     }
 
@@ -135,7 +214,12 @@ public struct PolicyStoreData: Codable, Equatable, Sendable {
         case persistedWriteMode
         case persistedWriteUntil
         case classicCaffeineClick
+        case menuBarClickMode
         case promptOnLockedWrite
+        case preventSleepDuringTasks
+        case keepAwakePreventDisplaySleep
+        case persistedKeepAwakeMode
+        case persistedKeepAwakeUntil
         case profiles
     }
 
@@ -147,8 +231,15 @@ public struct PolicyStoreData: Codable, Equatable, Sendable {
         self.persistedMasterActive = try c.decodeIfPresent(Bool.self, forKey: .persistedMasterActive) ?? true
         self.persistedWriteMode = try c.decodeIfPresent(String.self, forKey: .persistedWriteMode) ?? "indefinite"
         self.persistedWriteUntil = try c.decodeIfPresent(TimeInterval.self, forKey: .persistedWriteUntil)
-        self.classicCaffeineClick = try c.decodeIfPresent(Bool.self, forKey: .classicCaffeineClick) ?? false
+        let classic = try c.decodeIfPresent(Bool.self, forKey: .classicCaffeineClick) ?? false
+        self.classicCaffeineClick = classic
+        self.menuBarClickMode = try c.decodeIfPresent(MenuBarClickMode.self, forKey: .menuBarClickMode)
+            ?? (classic ? .toggleAirlock : .standardMenu)
         self.promptOnLockedWrite = try c.decodeIfPresent(Bool.self, forKey: .promptOnLockedWrite) ?? true
+        self.preventSleepDuringTasks = try c.decodeIfPresent(Bool.self, forKey: .preventSleepDuringTasks) ?? true
+        self.keepAwakePreventDisplaySleep = try c.decodeIfPresent(Bool.self, forKey: .keepAwakePreventDisplaySleep) ?? true
+        self.persistedKeepAwakeMode = try c.decodeIfPresent(String.self, forKey: .persistedKeepAwakeMode) ?? "off"
+        self.persistedKeepAwakeUntil = try c.decodeIfPresent(TimeInterval.self, forKey: .persistedKeepAwakeUntil)
         self.profiles = try c.decodeIfPresent([CapabilityProfile].self, forKey: .profiles) ?? []
     }
 }
@@ -275,6 +366,9 @@ public struct PublicManifest: Codable, Equatable, Sendable {
     public var daemonPID: Int32
     public var masterActive: Bool
     public var writeValve: String
+    public var keepAwake: String
+    public var keepAwakePreventDisplaySleep: Bool
+    public var preventSleepDuringTasks: Bool
     public var activeBackgroundJobs: Int
     public var sleepAssertionActive: Bool
     public var shimsDirectory: String
@@ -288,6 +382,9 @@ public struct PublicManifest: Codable, Equatable, Sendable {
         daemonPID: Int32,
         masterActive: Bool,
         writeValve: String,
+        keepAwake: String = "off",
+        keepAwakePreventDisplaySleep: Bool = true,
+        preventSleepDuringTasks: Bool = true,
         activeBackgroundJobs: Int = 0,
         sleepAssertionActive: Bool = false,
         shimsDirectory: String,
@@ -300,6 +397,9 @@ public struct PublicManifest: Codable, Equatable, Sendable {
         self.daemonPID = daemonPID
         self.masterActive = masterActive
         self.writeValve = writeValve
+        self.keepAwake = keepAwake
+        self.keepAwakePreventDisplaySleep = keepAwakePreventDisplaySleep
+        self.preventSleepDuringTasks = preventSleepDuringTasks
         self.activeBackgroundJobs = activeBackgroundJobs
         self.sleepAssertionActive = sleepAssertionActive
         self.shimsDirectory = shimsDirectory
@@ -310,6 +410,7 @@ public struct PublicManifest: Codable, Equatable, Sendable {
 
     enum CodingKeys: String, CodingKey {
         case version, updatedAt, daemonPID, masterActive, writeValve
+        case keepAwake, keepAwakePreventDisplaySleep, preventSleepDuringTasks
         case activeBackgroundJobs, sleepAssertionActive
         case shimsDirectory, binDirectory, envScriptPath, profiles
     }
@@ -321,6 +422,9 @@ public struct PublicManifest: Codable, Equatable, Sendable {
         self.daemonPID = try c.decode(Int32.self, forKey: .daemonPID)
         self.masterActive = try c.decode(Bool.self, forKey: .masterActive)
         self.writeValve = try c.decode(String.self, forKey: .writeValve)
+        self.keepAwake = try c.decodeIfPresent(String.self, forKey: .keepAwake) ?? "off"
+        self.keepAwakePreventDisplaySleep = try c.decodeIfPresent(Bool.self, forKey: .keepAwakePreventDisplaySleep) ?? true
+        self.preventSleepDuringTasks = try c.decodeIfPresent(Bool.self, forKey: .preventSleepDuringTasks) ?? true
         self.activeBackgroundJobs = try c.decodeIfPresent(Int.self, forKey: .activeBackgroundJobs) ?? 0
         self.sleepAssertionActive = try c.decodeIfPresent(Bool.self, forKey: .sleepAssertionActive) ?? false
         self.shimsDirectory = try c.decode(String.self, forKey: .shimsDirectory)
@@ -337,8 +441,38 @@ public enum AirlockRequestKind: String, Codable, Sendable {
     case http
     case exec
     case bg
+    case awake
     case propose
     case reload
+}
+
+public enum AwakeAction: String, Codable, Sendable {
+    case status
+    case on
+    case off
+    case toggle
+}
+
+public struct AwakeRequestPayload: Codable, Equatable, Sendable {
+    public var action: AwakeAction
+    /// Duration in seconds when `action == .on`; `nil` or `<= 0` means indefinite.
+    public var durationSeconds: Double?
+    /// Optional update to whether Keep-Awake also prevents display sleep.
+    public var preventDisplaySleep: Bool?
+    /// Optional update to whether active Sidehatch tasks automatically prevent idle system sleep.
+    public var preventSleepDuringTasks: Bool?
+
+    public init(
+        action: AwakeAction,
+        durationSeconds: Double? = nil,
+        preventDisplaySleep: Bool? = nil,
+        preventSleepDuringTasks: Bool? = nil
+    ) {
+        self.action = action
+        self.durationSeconds = durationSeconds
+        self.preventDisplaySleep = preventDisplaySleep
+        self.preventSleepDuringTasks = preventSleepDuringTasks
+    }
 }
 
 public enum DetachedJobAction: String, Codable, Sendable {
@@ -441,6 +575,7 @@ public struct AirlockRequest: Codable, Equatable, Sendable {
     public var http: HTTPRequestPayload?
     public var exec: ExecRequestPayload?
     public var bg: DetachedJobRequestPayload?
+    public var awake: AwakeRequestPayload?
     public var proposal: PolicyProposal?
     public var reload: ReloadRequestPayload?
 
@@ -453,6 +588,7 @@ public struct AirlockRequest: Codable, Equatable, Sendable {
         http: HTTPRequestPayload? = nil,
         exec: ExecRequestPayload? = nil,
         bg: DetachedJobRequestPayload? = nil,
+        awake: AwakeRequestPayload? = nil,
         proposal: PolicyProposal? = nil,
         reload: ReloadRequestPayload? = nil
     ) {
@@ -464,12 +600,13 @@ public struct AirlockRequest: Codable, Equatable, Sendable {
         self.http = http
         self.exec = exec
         self.bg = bg
+        self.awake = awake
         self.proposal = proposal
         self.reload = reload
     }
 
     enum CodingKeys: String, CodingKey {
-        case kind, cwd, timeoutSeconds, streamOutput, gitArgs, http, exec, bg, proposal, reload
+        case kind, cwd, timeoutSeconds, streamOutput, gitArgs, http, exec, bg, awake, proposal, reload
     }
 
     public init(from decoder: Decoder) throws {
@@ -482,6 +619,7 @@ public struct AirlockRequest: Codable, Equatable, Sendable {
         self.http = try c.decodeIfPresent(HTTPRequestPayload.self, forKey: .http)
         self.exec = try c.decodeIfPresent(ExecRequestPayload.self, forKey: .exec)
         self.bg = try c.decodeIfPresent(DetachedJobRequestPayload.self, forKey: .bg)
+        self.awake = try c.decodeIfPresent(AwakeRequestPayload.self, forKey: .awake)
         self.proposal = try c.decodeIfPresent(PolicyProposal.self, forKey: .proposal)
         self.reload = try c.decodeIfPresent(ReloadRequestPayload.self, forKey: .reload)
     }
