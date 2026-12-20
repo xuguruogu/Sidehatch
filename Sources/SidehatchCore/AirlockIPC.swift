@@ -10,6 +10,8 @@ public struct AirlockLayout: Sendable {
     public let responsesDir: URL
     public let streamsDir: URL
     public let jobsDir: URL
+    public let stagedDir: URL
+    public let stagedAppBundleURL: URL
     public let shimsDir: URL
     public let binDir: URL
     public let notifyFIFO: URL
@@ -35,6 +37,8 @@ public struct AirlockLayout: Sendable {
         self.responsesDir = airlockDir.appendingPathComponent("responses", isDirectory: true)
         self.streamsDir = airlockDir.appendingPathComponent("streams", isDirectory: true)
         self.jobsDir = airlockDir.appendingPathComponent("jobs", isDirectory: true)
+        self.stagedDir = root.appendingPathComponent("staged", isDirectory: true)
+        self.stagedAppBundleURL = stagedDir.appendingPathComponent("Sidehatch.app", isDirectory: true)
         self.shimsDir = root.appendingPathComponent("shims", isDirectory: true)
         self.binDir = root.appendingPathComponent("bin", isDirectory: true)
         self.notifyFIFO = runDir.appendingPathComponent("notify.fifo")
@@ -49,11 +53,72 @@ public struct AirlockLayout: Sendable {
         for dir in [baseDir, shimsDir, binDir] {
             try fm.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o755])
         }
-        for privateDir in [airlockDir, runDir, requestsDir, inflightDir, responsesDir, streamsDir, jobsDir] {
+        for privateDir in [airlockDir, runDir, requestsDir, inflightDir, responsesDir, streamsDir, jobsDir, stagedDir] {
             try fm.createDirectory(at: privateDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
             try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: privateDir.path)
         }
         Self.ensureFIFO(at: notifyFIFO.path)
+    }
+
+    /// Promotes a pre-staged `staged/Sidehatch.app` bundle into `installedBundlePath` ONLY right at reload/idle boundary
+    /// so running Mach-O binaries are never overwritten mid-flight while `SidehatchApp` is executing active jobs.
+    public func promoteStagedBundleIfPresent(to installedBundlePath: String) -> String? {
+        let fm = FileManager.default
+        let stagedContents = stagedAppBundleURL.appendingPathComponent("Contents", isDirectory: true)
+        guard fm.fileExists(atPath: stagedContents.path) else {
+            return nil
+        }
+        if let verifyErr = ExecutionEngine.verifyInstalledBundleIntegrity(bundlePath: stagedAppBundleURL.path) {
+            return "staged bundle integrity check failed: \(verifyErr)"
+        }
+
+        let targetApp = URL(fileURLWithPath: installedBundlePath, isDirectory: true)
+        let targetContents = targetApp.appendingPathComponent("Contents", isDirectory: true)
+        let tmpStaging = targetApp.appendingPathComponent(".Contents.promoting.\(ProcessInfo.processInfo.processIdentifier)", isDirectory: true)
+        let tmpOld = targetApp.appendingPathComponent(".Contents.old.\(ProcessInfo.processInfo.processIdentifier)", isDirectory: true)
+
+        do {
+            try fm.createDirectory(at: targetApp, withIntermediateDirectories: true)
+            try? fm.removeItem(at: tmpStaging)
+            try? fm.removeItem(at: tmpOld)
+            try fm.copyItem(at: stagedContents, to: tmpStaging)
+            if fm.fileExists(atPath: targetContents.path) {
+                try fm.moveItem(at: targetContents, to: tmpOld)
+            }
+            try fm.moveItem(at: tmpStaging, to: targetContents)
+            try? fm.removeItem(at: tmpOld)
+
+            if fm.isExecutableFile(atPath: "/usr/bin/codesign") {
+                let signRes = ProcessRunner.runSubprocess(
+                    executable: "/usr/bin/codesign",
+                    args: ["--force", "--deep", "-s", "-", targetApp.path],
+                    cwd: nil,
+                    env: ProcessRunner.buildHostEnvironment(envFiles: []),
+                    timeout: 15
+                )
+                if signRes.exitCode != 0 {
+                    return "codesign failed after staged bundle promotion: \(signRes.stderr)"
+                }
+            }
+
+            let promotedCLI = targetContents.appendingPathComponent("MacOS/sidehatch")
+            if fm.isExecutableFile(atPath: promotedCLI.path) {
+                let dstCLI = binDir.appendingPathComponent("sidehatch")
+                let tmpCLI = binDir.appendingPathComponent(".sidehatch.promoted.\(ProcessInfo.processInfo.processIdentifier)")
+                try? fm.removeItem(at: tmpCLI)
+                try fm.copyItem(at: promotedCLI, to: tmpCLI)
+                try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: tmpCLI.path)
+                if fm.fileExists(atPath: dstCLI.path) {
+                    _ = try fm.replaceItemAt(dstCLI, withItemAt: tmpCLI)
+                } else {
+                    try fm.moveItem(at: tmpCLI, to: dstCLI)
+                }
+            }
+            try? fm.removeItem(at: stagedAppBundleURL)
+            return nil
+        } catch {
+            return "failed promoting staged Sidehatch.app: \(error.localizedDescription)"
+        }
     }
 
     public static func ensureFIFO(at path: String) {

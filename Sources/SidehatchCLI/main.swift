@@ -176,6 +176,7 @@ private func printUsage() {
       sidehatch http <profile-id> <METHOD> <path-or-https-url> [--header K:V] [--data BODY] [--output FILE] [--timeout <sec>]
       sidehatch exec [--profile <id>] [--timeout <sec>] <executable-or-python3> [args...]
       sidehatch bg start [--id <job_id>] [--profile <id>] [--timeout <sec>] [--step "<label>=<exec> <args...>"] [<executable> <args...>]
+      sidehatch bg resume <job_id> [--from-step <N|label>] [--json]
       sidehatch bg status <job_id> [--tail-lines <N>] [--json]
       sidehatch bg wait <job_id> [--timeout <sec>] [--tail-lines <N>] [--json]
       sidehatch bg list [--json]
@@ -345,7 +346,7 @@ private func runBgCommand(defaultAction: String?, rest: [String], cwd: String, l
         actionStr = preset
     } else {
         guard let first = args.first else {
-            fputs("usage: sidehatch bg <start|status|wait|list|cancel> [options]\n", stderr)
+            fputs("usage: sidehatch bg <start|resume|status|wait|list|cancel> [options]\n", stderr)
             return 2
         }
         if first == "-h" || first == "--help" {
@@ -460,6 +461,42 @@ private func runBgCommand(defaultAction: String?, rest: [String], cwd: String, l
         if !resp.stdout.isEmpty {
             formatDetachedJobSummary(resp.stdout, jsonOut: jsonOut)
         }
+        return resp.exitCode
+
+    case "resume", "continue":
+        var jobId: String?
+        var fromStep: String?
+        var jsonOut = false
+        var i = 0
+        while i < args.count {
+            switch args[i] {
+            case "--id", "--job-id":
+                guard i + 1 < args.count else { fputs("sidehatch bg resume: --id requires job_id\n", stderr); return 2 }
+                jobId = args[i + 1]; i += 2
+            case "--from-step", "--from":
+                guard i + 1 < args.count else { fputs("sidehatch bg resume: --from-step requires 1-based step index or label\n", stderr); return 2 }
+                fromStep = args[i + 1]; i += 2
+            case "--json":
+                jsonOut = true; i += 1
+            case "-h", "--help":
+                print("usage: sidehatch bg resume <job_id> [--from-step <1-based-index-or-label>] [--json]")
+                return 0
+            default:
+                if !args[i].hasPrefix("-") && jobId == nil {
+                    jobId = args[i]; i += 1
+                } else {
+                    fputs("sidehatch bg resume: unknown option '\(args[i])'\n", stderr); return 2
+                }
+            }
+        }
+        guard let id = jobId else {
+            fputs("usage: sidehatch bg resume <job_id> [--from-step <N|label>] [--json]\n", stderr)
+            return 2
+        }
+        let payload = DetachedJobRequestPayload(action: .resume, jobId: id, fromStep: fromStep)
+        let resp = AirlockClient.send(AirlockRequest(kind: .bg, cwd: cwd, timeoutSeconds: 30, bg: payload), layout: layout)
+        if !resp.stderr.isEmpty { FileHandle.standardError.write(Data(resp.stderr.utf8)) }
+        if !resp.stdout.isEmpty { formatDetachedJobSummary(resp.stdout, jsonOut: jsonOut) }
         return resp.exitCode
 
     case "status":
@@ -585,7 +622,7 @@ private func runBgCommand(defaultAction: String?, rest: [String], cwd: String, l
         return resp.exitCode
 
     default:
-        fputs("sidehatch bg: unknown action '\(actionStr)' (expected start|status|wait|list|cancel)\n", stderr)
+        fputs("sidehatch bg: unknown action '\(actionStr)' (expected start|resume|status|wait|list|cancel)\n", stderr)
         return 2
     }
 }
@@ -1231,6 +1268,14 @@ private func runReloadCommand(rest: [String], cwd: String, layout: AirlockLayout
         reload: payload
     )
     let resp = AirlockClient.send(req, layout: layout)
+    if resp.exitCode == 75 {
+        if jsonOut && !resp.stdout.isEmpty {
+            FileHandle.standardOutput.write(Data(resp.stdout.utf8))
+        } else if !resp.stderr.isEmpty {
+            FileHandle.standardError.write(Data(resp.stderr.utf8))
+        }
+        return 75
+    }
     guard resp.exitCode == 0 else {
         return emitAndReturn(resp)
     }
@@ -1356,10 +1401,13 @@ private func runSelfUpdateCommand(rest: [String], cwd: String, layout: AirlockLa
         }
     }
 
-    print("[sidehatch self-update] 2/3 Building, signing & installing Sidehatch.app + CLI shims ...")
+    let livePing = AirlockClient.send(AirlockRequest(kind: .ping, timeoutSeconds: 2.0), layout: layout, claimTimeoutSeconds: 1.0)
+    let daemonIsLive = (livePing.exitCode == 0)
+    let makeTarget = (daemonIsLive && !force) ? "stage" : "install"
+    print("[sidehatch self-update] 2/3 Building & signing Sidehatch.app (\(makeTarget)) + CLI shims ...")
     let installRes = ProcessRunner.runSubprocess(
         executable: makeBin,
-        args: ["-C", repoDir, "install"],
+        args: ["-C", repoDir, makeTarget],
         cwd: repoDir,
         env: buildEnv,
         timeout: 300
@@ -1374,10 +1422,19 @@ private func runSelfUpdateCommand(rest: [String], cwd: String, layout: AirlockLa
         print(String(format: "[sidehatch self-update] Reclaimed %d stale git-relay repo(s) (%.1f MiB).", gc.removedCount, mib))
     }
 
+    if !daemonIsLive {
+        print("[sidehatch self-update] 3/3 Installed Sidehatch.app cleanly (daemon was not running).")
+        return 0
+    }
     print("[sidehatch self-update] 3/3 Hot-reloading running Sidehatch.app menu-bar daemon ...")
     var reloadArgs = ["--wait-idle", String(Int(waitIdleSec))]
     if force { reloadArgs.append("--force") }
-    return runReloadCommand(rest: reloadArgs, cwd: repoDir, layout: layout)
+    let rc = runReloadCommand(rest: reloadArgs, cwd: repoDir, layout: layout)
+    if rc == 75 {
+        print("[sidehatch self-update] Update staged cleanly without touching active daemon binary; Sidehatch.app will auto-reload as soon as in-flight tasks drain.")
+        return 0
+    }
+    return rc
 }
 
 private func runDirectCLI(args: [String], layout: AirlockLayout) -> Int32 {
@@ -1543,6 +1600,8 @@ private func runDirectCLI(args: [String], layout: AirlockLayout) -> Int32 {
         return runBgCommand(defaultAction: nil, rest: rest, cwd: cwd, layout: layout)
     case "bg-start":
         return runBgCommand(defaultAction: "start", rest: rest, cwd: cwd, layout: layout)
+    case "bg-resume":
+        return runBgCommand(defaultAction: "resume", rest: rest, cwd: cwd, layout: layout)
     case "bg-status":
         return runBgCommand(defaultAction: "status", rest: rest, cwd: cwd, layout: layout)
     case "bg-wait":
@@ -1624,7 +1683,7 @@ private func runDirectCLI(args: [String], layout: AirlockLayout) -> Int32 {
             maxIdleSeconds: maxAgeHours * 3600.0,
             removeLegacyUnprefixedNow: true
         )
-        let prunedJobs = DetachedJobManager(layout: layout).pruneCompletedJobs(maxAgeSeconds: maxAgeHours * 3600.0)
+        let prunedJobs = DetachedJobManager.pruneCompletedJobsOffline(layout: layout, maxAgeSeconds: maxAgeHours * 3600.0)
         let mib = Double(res.reclaimedBytes) / (1024.0 * 1024.0)
         print(String(format: "Removed %d stale git-relay repo(s) (%.2f MiB) and %d completed bg job record(s).", res.removedCount, mib, prunedJobs))
         return 0

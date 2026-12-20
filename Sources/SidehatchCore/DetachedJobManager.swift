@@ -144,6 +144,20 @@ public final class PowerAssertionManager: @unchecked Sendable {
     }
 }
 
+public struct DetachedJobSavedSpec: Codable, Equatable, Sendable {
+    public var jobId: String
+    public var cwd: String
+    public var steps: [DetachedJobStepSpec]
+    public var autoResumeOnRestart: Bool
+
+    public init(jobId: String, cwd: String, steps: [DetachedJobStepSpec], autoResumeOnRestart: Bool = true) {
+        self.jobId = jobId
+        self.cwd = cwd
+        self.steps = steps
+        self.autoResumeOnRestart = autoResumeOnRestart
+    }
+}
+
 public struct DetachedJobStepStatus: Codable, Equatable, Sendable {
     public var index: Int
     public var label: String
@@ -210,11 +224,14 @@ public final class DetachedJobManager: @unchecked Sendable {
     private let layout: AirlockLayout
     private let lock = NSLock()
     private var activeContexts: [String: ActiveDetachedJobContext] = [:]
+    private var interruptedJobIDsOnStartup: [String] = []
     private let jobQueue = DispatchQueue(label: "dev.sidehatch.detached.jobs", qos: .userInitiated, attributes: .concurrent)
 
-    public init(layout: AirlockLayout) {
+    public init(layout: AirlockLayout, isDaemon: Bool = true) {
         self.layout = layout
-        self.reconcileOrphanedJobsOnStartup()
+        if isDaemon {
+            self.reconcileOrphanedJobsOnStartup()
+        }
     }
 
     public var activeJobsCount: Int {
@@ -244,8 +261,32 @@ public final class DetachedJobManager: @unchecked Sendable {
         jobDirectory(for: jobId).appendingPathComponent("status.json")
     }
 
+    private func specFileURL(for jobId: String) -> URL {
+        jobDirectory(for: jobId).appendingPathComponent("spec.json")
+    }
+
     private func logFileURL(for jobId: String) -> URL {
         jobDirectory(for: jobId).appendingPathComponent("output.log")
+    }
+
+    private func persistSpec(_ spec: DetachedJobSavedSpec) {
+        let dir = jobDirectory(for: spec.jobId)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let enc = JSONEncoder()
+        enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+        guard let data = try? enc.encode(spec) else { return }
+        let dst = specFileURL(for: spec.jobId)
+        let tmp = dir.appendingPathComponent(".spec.json.tmp.\(UUID().uuidString.prefix(8))")
+        if (try? data.write(to: tmp)) != nil {
+            chmod(tmp.path, 0o600)
+            _ = Darwin.rename(tmp.path, dst.path)
+        }
+    }
+
+    private func loadPersistedSpec(jobId: String) -> DetachedJobSavedSpec? {
+        let url = specFileURL(for: jobId)
+        guard let data = try? Data(contentsOf: url) else { return nil }
+        return try? JSONDecoder().decode(DetachedJobSavedSpec.self, from: data)
     }
 
     private func persistStatus(_ record: DetachedJobStatusRecord) {
@@ -274,6 +315,7 @@ public final class DetachedJobManager: @unchecked Sendable {
             return
         }
         let now = Date().timeIntervalSince1970
+        var interrupted: [String] = []
         for dir in entries {
             let sfile = dir.appendingPathComponent("status.json")
             guard let data = try? Data(contentsOf: sfile),
@@ -297,7 +339,54 @@ public final class DetachedJobManager: @unchecked Sendable {
                 }
             }
             persistStatus(rec)
+            interrupted.append(rec.jobId)
         }
+        lock.lock()
+        interruptedJobIDsOnStartup = interrupted
+        lock.unlock()
+    }
+
+    /// Automatically resumes interrupted detached jobs that persisted `spec.json` with `autoResumeOnRestart == true`.
+    public func recoverInterruptedJobsOnStartup(engine: ExecutionEngine) {
+        lock.lock()
+        let pending = interruptedJobIDsOnStartup
+        interruptedJobIDsOnStartup.removeAll()
+        lock.unlock()
+
+        for jobId in pending {
+            guard let spec = loadPersistedSpec(jobId: jobId), spec.autoResumeOnRestart else {
+                continue
+            }
+            _ = resumeJob(
+                payload: DetachedJobRequestPayload(action: .resume, jobId: jobId),
+                cwd: spec.cwd,
+                engine: engine,
+                isAutoRecovery: true
+            )
+        }
+    }
+
+    public static func pruneCompletedJobsOffline(layout: AirlockLayout, maxAgeSeconds: TimeInterval) -> Int {
+        let fm = FileManager.default
+        guard let entries = try? fm.contentsOfDirectory(at: layout.jobsDir, includingPropertiesForKeys: [.contentModificationDateKey]) else {
+            return 0
+        }
+        let now = Date().timeIntervalSince1970
+        var removed = 0
+        for dir in entries {
+            let sfile = dir.appendingPathComponent("status.json")
+            if let data = try? Data(contentsOf: sfile),
+               let rec = try? JSONDecoder().decode(DetachedJobStatusRecord.self, from: data) {
+                if !rec.isTerminal { continue }
+                let anchor = rec.finishedAt ?? rec.createdAt
+                if (now - anchor) >= maxAgeSeconds {
+                    if (try? fm.removeItem(at: dir)) != nil {
+                        removed += 1
+                    }
+                }
+            }
+        }
+        return removed
     }
 
     public func pruneCompletedJobs(maxAgeSeconds: TimeInterval) -> Int {
@@ -397,6 +486,7 @@ public final class DetachedJobManager: @unchecked Sendable {
             "cwd": rec.cwd,
             "log_file": rec.logPath,
             "status_file": rec.statusPath,
+            "has_saved_spec": FileManager.default.fileExists(atPath: specFileURL(for: rec.jobId).path),
             "steps": stepsArr
         ]
         if let pid = rec.activePID { out["active_pid"] = Int(pid) }
@@ -417,6 +507,8 @@ public final class DetachedJobManager: @unchecked Sendable {
         switch payload.action {
         case .start:
             return startJob(payload: payload, cwd: cwd, engine: engine)
+        case .resume:
+            return resumeJob(payload: payload, cwd: cwd, engine: engine, isAutoRecovery: false)
         case .status:
             return queryStatus(jobId: payload.jobId, tailLines: payload.tailLines ?? 40)
         case .wait:
@@ -431,6 +523,32 @@ public final class DetachedJobManager: @unchecked Sendable {
         case .cancel:
             return cancelJob(jobId: payload.jobId, tailLines: payload.tailLines ?? 30)
         }
+    }
+
+    private func prepareSteps(
+        rawSteps: [DetachedJobStepSpec],
+        cwd: String?,
+        engine: ExecutionEngine
+    ) -> Result<[(label: String, prepared: PreparedAuthorizedExec, timeout: Double)], AirlockResponse> {
+        var preparedSteps: [(label: String, prepared: PreparedAuthorizedExec, timeout: Double)] = []
+        for (idx, stepSpec) in rawSteps.enumerated() {
+            switch engine.prepareAuthorizedExec(stepSpec.exec, cwd: cwd) {
+            case .failure(let errResp):
+                return .failure(errResp)
+            case .success(let prep):
+                let stepLabel = (stepSpec.label?.isEmpty == false) ? stepSpec.label! : "step-\(idx + 1)"
+                let inferred = ProcessRunner.inferDefaultExecTimeout(
+                    scriptOrExecPath: stepSpec.exec.executable,
+                    args: stepSpec.exec.args
+                )
+                let resolvedTimeout = min(
+                    ProcessRunner.maxAllowedTimeoutSeconds,
+                    max(5.0, stepSpec.timeoutSeconds ?? inferred)
+                )
+                preparedSteps.append((stepLabel, prep, resolvedTimeout))
+            }
+        }
+        return .success(preparedSteps)
     }
 
     private func startJob(payload: DetachedJobRequestPayload, cwd: String?, engine: ExecutionEngine) -> AirlockResponse {
@@ -450,24 +568,12 @@ public final class DetachedJobManager: @unchecked Sendable {
         }
         lock.unlock()
 
-        // Upfront security & policy validation on EVERY step before detaching
-        var preparedSteps: [(label: String, prepared: PreparedAuthorizedExec, timeout: Double)] = []
-        for (idx, stepSpec) in rawSteps.enumerated() {
-            switch engine.prepareAuthorizedExec(stepSpec.exec, cwd: cwd) {
-            case .failure(let errResp):
-                return errResp
-            case .success(let prep):
-                let stepLabel = (stepSpec.label?.isEmpty == false) ? stepSpec.label! : "step-\(idx + 1)"
-                let inferred = ProcessRunner.inferDefaultExecTimeout(
-                    scriptOrExecPath: stepSpec.exec.executable,
-                    args: stepSpec.exec.args
-                )
-                let resolvedTimeout = min(
-                    ProcessRunner.maxAllowedTimeoutSeconds,
-                    max(5.0, stepSpec.timeoutSeconds ?? inferred)
-                )
-                preparedSteps.append((stepLabel, prep, resolvedTimeout))
-            }
+        let preparedSteps: [(label: String, prepared: PreparedAuthorizedExec, timeout: Double)]
+        switch prepareSteps(rawSteps: rawSteps, cwd: cwd, engine: engine) {
+        case .failure(let errResp):
+            return errResp
+        case .success(let prep):
+            preparedSteps = prep
         }
 
         let dir = jobDirectory(for: jobId)
@@ -477,6 +583,15 @@ public final class DetachedJobManager: @unchecked Sendable {
         } catch {
             return AirlockResponse(ok: false, exitCode: 1, stderr: "Sidehatch bg start: failed creating job dir: \(error)\n")
         }
+
+        let effectiveCwd = cwd ?? layout.baseDir.path
+        let savedSpec = DetachedJobSavedSpec(
+            jobId: jobId,
+            cwd: effectiveCwd,
+            steps: rawSteps,
+            autoResumeOnRestart: payload.autoResumeOnRestart ?? true
+        )
+        persistSpec(savedSpec)
 
         let logPath = logFileURL(for: jobId).path
         let statusPath = statusFileURL(for: jobId).path
@@ -496,7 +611,7 @@ public final class DetachedJobManager: @unchecked Sendable {
         let initialRecord = DetachedJobStatusRecord(
             jobId: jobId,
             state: "running",
-            cwd: cwd ?? layout.baseDir.path,
+            cwd: effectiveCwd,
             createdAt: now,
             startedAt: now,
             finishedAt: nil,
@@ -530,21 +645,179 @@ public final class DetachedJobManager: @unchecked Sendable {
                 self.lock.unlock()
                 engine?.endActivity()
             }
-            self.runDetachedPipeline(ctx: ctx, steps: preparedSteps, engine: engine)
+            self.runDetachedPipeline(ctx: ctx, steps: preparedSteps, startIndex: 0, engine: engine)
         }
 
         let body = encodeJSONPayload(serializeJobDict(initialRecord, tailLines: 0))
         return AirlockResponse(ok: true, exitCode: 0, stdout: body)
     }
 
-    private func runDetachedPipeline(
+    private func resumeJob(
+        payload: DetachedJobRequestPayload,
+        cwd: String?,
+        engine: ExecutionEngine,
+        isAutoRecovery: Bool
+    ) -> AirlockResponse {
+        guard let rawId = payload.jobId?.trimmingCharacters(in: .whitespacesAndNewlines), !rawId.isEmpty else {
+            return AirlockResponse(ok: false, exitCode: 2, stderr: "Sidehatch bg resume: job_id is required.\n")
+        }
+        let jobId = Self.sanitizeJobID(rawId)
+
+        lock.lock()
+        if activeContexts[jobId] != nil {
+            lock.unlock()
+            return AirlockResponse(ok: false, exitCode: 2, stderr: "Sidehatch bg resume: job '\(jobId)' is already running.\n")
+        }
+        lock.unlock()
+
+        guard let savedSpec = loadPersistedSpec(jobId: jobId), !savedSpec.steps.isEmpty else {
+            return AirlockResponse(
+                ok: false,
+                exitCode: 2,
+                stderr: "Sidehatch bg resume: no saved spec.json found for job '\(jobId)'. Re-submit via `sidehatch bg start --id \(jobId) ...`.\n"
+            )
+        }
+
+        let existingStatus = loadPersistedStatus(jobId: jobId)
+        let effectiveCwd = savedSpec.cwd.isEmpty ? (cwd ?? layout.baseDir.path) : savedSpec.cwd
+
+        let preparedSteps: [(label: String, prepared: PreparedAuthorizedExec, timeout: Double)]
+        switch prepareSteps(rawSteps: savedSpec.steps, cwd: effectiveCwd, engine: engine) {
+        case .failure(let errResp):
+            return errResp
+        case .success(let prep):
+            preparedSteps = prep
+        }
+
+        let startIndex: Int
+        if let explicitFrom = payload.fromStep?.trimmingCharacters(in: .whitespacesAndNewlines), !explicitFrom.isEmpty {
+            if let oneBased = Int(explicitFrom), oneBased >= 1 && oneBased <= preparedSteps.count {
+                startIndex = oneBased - 1
+            } else if let byLabel = preparedSteps.firstIndex(where: { $0.label.caseInsensitiveCompare(explicitFrom) == .orderedSame }) {
+                startIndex = byLabel
+            } else {
+                let labels = preparedSteps.enumerated().map { "\($0.offset + 1):\($0.element.label)" }.joined(separator: ", ")
+                return AirlockResponse(
+                    ok: false,
+                    exitCode: 2,
+                    stderr: "Sidehatch bg resume: invalid --from-step '\(explicitFrom)' (available steps: \(labels)).\n"
+                )
+            }
+        } else if let prev = existingStatus, prev.steps.count == preparedSteps.count,
+                  let firstIncomplete = prev.steps.firstIndex(where: { $0.state != "succeeded" }) {
+            startIndex = firstIncomplete
+        } else {
+            startIndex = 0
+        }
+
+        let now = Date().timeIntervalSince1970
+        let logPath = logFileURL(for: jobId).path
+        let statusPath = statusFileURL(for: jobId).path
+        if !FileManager.default.fileExists(atPath: logPath) {
+            _ = FileManager.default.createFile(atPath: logPath, contents: Data(), attributes: [.posixPermissions: 0o600])
+        }
+
+        let mergedSteps: [DetachedJobStepStatus] = preparedSteps.enumerated().map { idx, item in
+            if idx < startIndex, let prevStep = existingStatus?.steps[safe: idx], prevStep.state == "succeeded" {
+                return prevStep
+            }
+            return DetachedJobStepStatus(
+                index: idx,
+                label: item.label,
+                profileId: item.prepared.profile.id,
+                summary: item.prepared.summary,
+                timeoutSeconds: item.timeout,
+                state: idx == startIndex ? "running" : "pending"
+            )
+        }
+
+        let resumedRecord = DetachedJobStatusRecord(
+            jobId: jobId,
+            state: "running",
+            cwd: effectiveCwd,
+            createdAt: existingStatus?.createdAt ?? now,
+            startedAt: now,
+            finishedAt: nil,
+            currentStepIndex: startIndex,
+            totalSteps: preparedSteps.count,
+            activePID: nil,
+            exitCode: nil,
+            errorExcerpt: nil,
+            logPath: logPath,
+            statusPath: statusPath,
+            steps: mergedSteps
+        )
+
+        let ctx = ActiveDetachedJobContext(record: resumedRecord)
+        lock.lock()
+        if activeContexts[jobId] != nil {
+            lock.unlock()
+            return AirlockResponse(ok: false, exitCode: 2, stderr: "Sidehatch bg resume: job '\(jobId)' is already running.\n")
+        }
+        activeContexts[jobId] = ctx
+        lock.unlock()
+
+        let reasonTag = isAutoRecovery ? "AUTO-RESUMING after daemon restart" : "RESUMING"
+        Self.appendBanner(
+            to: logPath,
+            text: "\n=== [Sidehatch bg \(jobId)] \(reasonTag) from Step \(startIndex + 1)/\(preparedSteps.count) (\(preparedSteps[startIndex].label)) ===\n"
+        )
+        persistStatus(resumedRecord)
+        engine.beginActivity()
+
+        jobQueue.async { [weak self, weak engine] in
+            guard let self = self else { return }
+            defer {
+                self.lock.lock()
+                self.activeContexts.removeValue(forKey: jobId)
+                self.lock.unlock()
+                engine?.endActivity()
+            }
+            self.runDetachedPipeline(ctx: ctx, steps: preparedSteps, startIndex: startIndex, engine: engine)
+        }
+
+        let body = encodeJSONPayload(serializeJobDict(resumedRecord, tailLines: 0))
+        return AirlockResponse(ok: true, exitCode: 0, stdout: body)
+    }
+
+    private func recordTerminalJobAudit(
         ctx: ActiveDetachedJobContext,
         steps: [(label: String, prepared: PreparedAuthorizedExec, timeout: Double)],
         engine: ExecutionEngine?
     ) {
+        guard let eng = engine else { return }
+        ctx.lock.lock()
+        let rec = ctx.record
+        ctx.lock.unlock()
+
+        let highestTier: AccessTier = steps.contains(where: { $0.prepared.tier == .write }) ? .write : .read
+        let okSteps = rec.steps.filter { $0.state == "succeeded" }.count
+        let durMs = Int(max(0.0, (rec.finishedAt ?? Date().timeIntervalSince1970) - rec.startedAt) * 1000.0)
+        let ec = rec.exitCode ?? (rec.state == "succeeded" ? 0 : 1)
+        eng.recordAudit(
+            AuditEntry(
+                profileId: "bg",
+                tier: highestTier,
+                allowed: true,
+                durationMs: durMs,
+                summary: "bg \(rec.jobId) (\(okSteps)/\(rec.totalSteps) steps \(rec.state))",
+                exitCode: ec,
+                timedOut: ec == 124,
+                errorExcerpt: rec.errorExcerpt
+            )
+        )
+    }
+
+    private func runDetachedPipeline(
+        ctx: ActiveDetachedJobContext,
+        steps: [(label: String, prepared: PreparedAuthorizedExec, timeout: Double)],
+        startIndex: Int,
+        engine: ExecutionEngine?
+    ) {
         let logPath = ctx.record.logPath
 
-        for (idx, item) in steps.enumerated() {
+        for idx in startIndex..<steps.count {
+            let item = steps[idx]
             ctx.lock.lock()
             let wasCancelled = ctx.cancelRequested
             if !wasCancelled {
@@ -557,6 +830,7 @@ public final class DetachedJobManager: @unchecked Sendable {
 
             if wasCancelled {
                 markRemainingStepsSkippedAndFinish(ctx: ctx, fromIndex: idx, finalState: "cancelled", exitCode: 130, excerpt: "Cancelled by user")
+                recordTerminalJobAudit(ctx: ctx, steps: steps, engine: engine)
                 return
             }
 
@@ -609,6 +883,7 @@ public final class DetachedJobManager: @unchecked Sendable {
                 ctx.lock.unlock()
                 Self.appendBanner(to: logPath, text: "=== [Sidehatch bg \(ctx.jobId)] CANCELLED at step \(idx + 1)/\(steps.count) ===\n")
                 markRemainingStepsSkippedAndFinish(ctx: ctx, fromIndex: idx + 1, finalState: "cancelled", exitCode: 130, excerpt: "Cancelled by user")
+                recordTerminalJobAudit(ctx: ctx, steps: steps, engine: engine)
                 return
             }
 
@@ -627,6 +902,7 @@ public final class DetachedJobManager: @unchecked Sendable {
                     exitCode: res.exitCode,
                     excerpt: excerpt ?? "Step '\(item.label)' exited with code \(res.exitCode)"
                 )
+                recordTerminalJobAudit(ctx: ctx, steps: steps, engine: engine)
                 return
             }
 
@@ -641,10 +917,12 @@ public final class DetachedJobManager: @unchecked Sendable {
         ctx.record.state = "succeeded"
         ctx.record.activePID = nil
         ctx.record.exitCode = 0
+        ctx.record.errorExcerpt = nil
         ctx.record.finishedAt = fin
         persistStatus(ctx.record)
         ctx.notifyAllWaitersLocked()
         ctx.lock.unlock()
+        recordTerminalJobAudit(ctx: ctx, steps: steps, engine: engine)
     }
 
     private func markRemainingStepsSkippedAndFinish(
@@ -730,7 +1008,6 @@ public final class DetachedJobManager: @unchecked Sendable {
         ctx.waiters[waiterID] = sem
         ctx.lock.unlock()
 
-        // If the `sidehatch bg wait` client process exits (e.g. turn ended), wake THIS waiter early WITHOUT touching the running job!
         let selfPID = Darwin.getpid()
         var clientSource: DispatchSourceProcess?
         let watcherQueue = DispatchQueue(label: "dev.sidehatch.bgwait.\(waiterID.uuidString.prefix(8))")
@@ -843,5 +1120,11 @@ public final class DetachedJobManager: @unchecked Sendable {
             return AirlockResponse(ok: true, exitCode: 0, stdout: encodeJSONPayload(serializeJobDict(rec, tailLines: tailLines)))
         }
         return AirlockResponse(ok: true, exitCode: 0, stdout: "{\"ok\":true,\"job_id\":\"\(id)\",\"state\":\"cancelled\"}\n")
+    }
+}
+
+private extension Array {
+    subscript(safe index: Int) -> Element? {
+        indices.contains(index) ? self[index] : nil
     }
 }

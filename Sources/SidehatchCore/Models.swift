@@ -477,6 +477,7 @@ public struct AwakeRequestPayload: Codable, Equatable, Sendable {
 
 public enum DetachedJobAction: String, Codable, Sendable {
     case start
+    case resume
     case status
     case wait
     case list
@@ -499,6 +500,8 @@ public struct DetachedJobRequestPayload: Codable, Equatable, Sendable {
     public var action: DetachedJobAction
     public var jobId: String?
     public var steps: [DetachedJobStepSpec]?
+    public var fromStep: String?
+    public var autoResumeOnRestart: Bool?
     public var waitTimeoutSeconds: Double?
     public var tailLines: Int?
 
@@ -506,12 +509,16 @@ public struct DetachedJobRequestPayload: Codable, Equatable, Sendable {
         action: DetachedJobAction,
         jobId: String? = nil,
         steps: [DetachedJobStepSpec]? = nil,
+        fromStep: String? = nil,
+        autoResumeOnRestart: Bool? = nil,
         waitTimeoutSeconds: Double? = nil,
         tailLines: Int? = nil
     ) {
         self.action = action
         self.jobId = jobId
         self.steps = steps
+        self.fromStep = fromStep
+        self.autoResumeOnRestart = autoResumeOnRestart
         self.waitTimeoutSeconds = waitTimeoutSeconds
         self.tailLines = tailLines
     }
@@ -712,7 +719,8 @@ public struct AuditEntry: Codable, Equatable, Sendable, Identifiable {
         if timedOut || exitCode == 124 {
             return .timedOut
         }
-        if let code = exitCode, code != 0 {
+        // Exit 75 (`EX_TEMPFAIL`) denotes non-error continuation (`bg wait` window elapsed while job runs, or deferred idle reload)
+        if let code = exitCode, code != 0, code != 75 {
             return .failed(code)
         }
         return .succeeded

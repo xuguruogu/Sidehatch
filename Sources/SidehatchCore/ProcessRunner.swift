@@ -917,8 +917,35 @@ public enum ProcessRunner {
         return stripped.isEmpty
     }
 
+    private static func hasDiagnosticSignal(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        let lower = trimmed.lowercased()
+        let errorSignals = [
+            "error:", "fatal:", "traceback", "exception", "runtimeerror",
+            "modulenotfounderror", "permissionerror", "operation not permitted",
+            "failed", "failure", "sigbus", "sigsegv", "sigabrt",
+            "\"ok\": false", "\"ok\":false", "\"iserror\": true", "\"iserror\":true",
+            "\"blocked_stage\"", "\"failed_checks\"", "\"auto_triage\"",
+            "code=200", "code=4", "http 4", "http 5", "errno "
+        ]
+        return errorSignals.contains(where: { lower.contains($0) })
+    }
+
     public static func extractErrorExcerpt(stderr: String, stdout: String, maxChars: Int = 320) -> String? {
-        let source = !stderr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? stderr : stdout
+        let trimmedErr = stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedOut = stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        let source: String
+        if trimmedErr.isEmpty {
+            source = stdout
+        } else if !trimmedOut.isEmpty && !hasDiagnosticSignal(trimmedErr) && hasDiagnosticSignal(trimmedOut) {
+            // Many outer-loop watchers (`gongfeng.py mr-wait`, `pb_remote.py`, `devcloud_fleet.py`) emit
+            // periodic heartbeat banners on stderr and structured JSON / compiler errors on stdout.
+            source = stdout
+        } else {
+            source = stderr
+        }
+
         let nonEmptyLines = source
             .components(separatedBy: .newlines)
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -929,8 +956,9 @@ public enum ProcessRunner {
         let lines = meaningfulLines.isEmpty ? nonEmptyLines : meaningfulLines
 
         let jsonDiagnosticMarkers = [
-            "\"error\"", "\"reason\"", "\"message\"", "\"cause\"",
-            "\"blocked_stage\"", "\"errors\"", "\"iserror\""
+            "\"phase\"", "\"error\"", "\"reason\"", "\"message\"", "\"cause\"",
+            "\"blocked_stage\"", "\"errors\"", "\"iserror\"", "\"auto_triage\"",
+            "\"description\"", "\"detail\""
         ]
         let looksLikeStructuredJSON = nonEmptyLines.first?.hasPrefix("{") == true
             || nonEmptyLines.last?.hasSuffix("}") == true
@@ -955,7 +983,8 @@ public enum ProcessRunner {
         let headlineMarkers = [
             "fatal:", "error:", "ssh:", "kex_exchange_identification",
             "modulenotfounderror", "runtimeerror", "permissionerror",
-            "traceback", "exception", "http ", "connection ", "failed"
+            "traceback", "exception", "http ", "connection ", "failed",
+            "sigbus", "sigsegv"
         ]
         let tail = Array(lines.suffix(3))
         var selected = tail

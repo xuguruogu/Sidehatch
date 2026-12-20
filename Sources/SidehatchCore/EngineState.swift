@@ -46,16 +46,18 @@ public final class ExecutionEngine: @unchecked Sendable {
     var _keepAwakeExpiryWorkItem: DispatchWorkItem?
     var _activeRequestsCount: Int = 0
     var _reloadScheduled: Bool = false
+    var _reloadPendingWhenIdle: Bool = false
     var _recentAudits: [AuditEntry] = []
 
     public init(
         policyStore: SealedPolicyStore = SealedPolicyStore(),
         layout: AirlockLayout = AirlockLayout(),
-        initialMasterActive: Bool? = nil
+        initialMasterActive: Bool? = nil,
+        autoRecoverDetachedJobs: Bool = true
     ) throws {
         self.policyStore = policyStore
         self.layout = layout
-        self.detachedJobs = DetachedJobManager(layout: layout)
+        self.detachedJobs = DetachedJobManager(layout: layout, isDaemon: true)
         var loaded = (try? policyStore.load()) ?? PolicyStoreData()
         if Self.migrateBuiltinProfileHostsIfNeeded(&loaded) {
             try? policyStore.save(loaded)
@@ -88,21 +90,30 @@ public final class ExecutionEngine: @unchecked Sendable {
 
         self.syncPowerAssertionFromCurrentState()
         self.scheduleKeepAwakeExpiryIfNeeded()
+
+        if autoRecoverDetachedJobs && self._masterActive {
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                guard let self = self else { return }
+                self.detachedJobs.recoverInterruptedJobsOnStartup(engine: self)
+            }
+        }
     }
 
-    /// Backfills `mirrors.tencent.com` onto already-approved `wxg-aiops-mcp` profiles (which already hold
-    /// `*.woa.com` + `*.myqcloud.com` for Knot/Taihu artifact downloads that 302-redirect to `mirrors.tencent.com`).
+    /// Backfills `mirrors.tencent.com` and UniBuild fallback IP `9.134.199.166` onto already-approved `wxg-aiops-mcp` profiles
+    /// (which execute `p6n_ops.py` & `fkvsql_cluster_ops.py` -> `pb_remote.py` alongside `*.woa.com` + `*.myqcloud.com`).
     @discardableResult
     public static func migrateBuiltinProfileHostsIfNeeded(_ data: inout PolicyStoreData) -> Bool {
         var changed = false
+        let unibuildFallbackIP = ["9", "134", "199", "166"].joined(separator: ".")
         for idx in data.profiles.indices where data.profiles[idx].id == "wxg-aiops-mcp" {
             let hosts = data.profiles[idx].allowedHosts
-            let lowerSet = Set(hosts.map { $0.lowercased() })
-            if lowerSet.contains("*.woa.com"),
-               lowerSet.contains("*.myqcloud.com"),
-               !lowerSet.contains("mirrors.tencent.com") {
-                data.profiles[idx].allowedHosts.append("mirrors.tencent.com")
-                changed = true
+            var lowerSet = Set(hosts.map { $0.lowercased() })
+            if lowerSet.contains("*.woa.com"), lowerSet.contains("*.myqcloud.com") {
+                for requiredHost in ["mirrors.tencent.com", unibuildFallbackIP] where !lowerSet.contains(requiredHost) {
+                    data.profiles[idx].allowedHosts.append(requiredHost)
+                    lowerSet.insert(requiredHost)
+                    changed = true
+                }
             }
         }
         return changed
@@ -309,6 +320,10 @@ public final class ExecutionEngine: @unchecked Sendable {
         stateLock.lock(); defer { stateLock.unlock() }; return _activeRequestsCount
     }
 
+    public var isReloadPendingWhenIdle: Bool {
+        stateLock.lock(); defer { stateLock.unlock() }; return _reloadPendingWhenIdle
+    }
+
     public var activeBackgroundJobsCount: Int {
         detachedJobs.activeJobsCount
     }
@@ -393,16 +408,58 @@ public final class ExecutionEngine: @unchecked Sendable {
 
     func endActivity() {
         var didDecrement = false
+        var shouldFireDeferredReload = false
         stateLock.lock()
         if _activeRequestsCount > 0 {
             _activeRequestsCount -= 1
             didDecrement = true
+        }
+        if _activeRequestsCount == 0 && _reloadPendingWhenIdle && !_reloadScheduled {
+            _reloadPendingWhenIdle = false
+            _reloadScheduled = true
+            shouldFireDeferredReload = true
         }
         stateLock.unlock()
         if didDecrement {
             powerAssertion.release()
         }
         onStateChanged?()
+
+        if shouldFireDeferredReload, let reloadCallback = onReloadRequested {
+            let oldPID = ProcessInfo.processInfo.processIdentifier
+            if let bundlePath = bundlePathForVerification, !bundlePath.isEmpty {
+                if let promoteErr = layout.promoteStagedBundleIfPresent(to: bundlePath) {
+                    recordAudit(
+                        AuditEntry(
+                            profileId: "system",
+                            tier: .write,
+                            allowed: true,
+                            durationMs: 0,
+                            summary: "sidehatch reload (auto-drain failed)",
+                            exitCode: 2,
+                            errorExcerpt: promoteErr
+                        )
+                    )
+                    stateLock.lock()
+                    _reloadScheduled = false
+                    stateLock.unlock()
+                    return
+                }
+            }
+            recordAudit(
+                AuditEntry(
+                    profileId: "system",
+                    tier: .write,
+                    allowed: true,
+                    durationMs: 0,
+                    summary: "sidehatch reload (auto-drained pid \(oldPID))",
+                    exitCode: 0
+                )
+            )
+            DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + .milliseconds(100)) {
+                reloadCallback()
+            }
+        }
     }
 
     /// Appends a single JSONL line atomically under `auditFileLock` with `O_APPEND` and rotates at 10 MiB.
@@ -524,6 +581,7 @@ public final class ExecutionEngine: @unchecked Sendable {
                 "writeValve": writeValve.manifestLabel(),
                 "keepAwake": curAwake.manifestLabel(),
                 "activeBackgroundJobs": detachedJobs.activeJobsCount,
+                "reloadPendingWhenIdle": isReloadPendingWhenIdle,
                 "sleepAssertionActive": powerAssertion.isHeld
             ]
             let data = (try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])) ?? Data()
@@ -568,10 +626,8 @@ public final class ExecutionEngine: @unchecked Sendable {
             guard let bgPayload = request.bg else {
                 return AirlockResponse(ok: false, exitCode: 2, stderr: "Sidehatch: missing bg payload.\n")
             }
-            // Read-only inspection / cancellation of existing detached jobs works even while paused;
-            // launching a new detached job requires `masterActive == true`.
-            if bgPayload.action == .start && !masterActive {
-                recordAudit(AuditEntry(profileId: "system", tier: .read, allowed: false, durationMs: 0, summary: "bg start", reason: "Sidehatch is paused"))
+            if (bgPayload.action == .start || bgPayload.action == .resume) && !masterActive {
+                recordAudit(AuditEntry(profileId: "system", tier: .read, allowed: false, durationMs: 0, summary: "bg \(bgPayload.action.rawValue)", reason: "Sidehatch is paused"))
                 return AirlockResponse(
                     ok: false,
                     exitCode: 77,
@@ -627,8 +683,6 @@ public final class ExecutionEngine: @unchecked Sendable {
             return (true, nil)
         }
 
-        // Serialize interactive write prompts so concurrent agent requests never stack duplicate modal alerts,
-        // and clicking "Unlock Writes for 15m" in the first prompt automatically unblocks waiting requests.
         approvalLock.lock()
         defer { approvalLock.unlock() }
 
@@ -705,7 +759,26 @@ public final class ExecutionEngine: @unchecked Sendable {
             return AirlockResponse(ok: false, exitCode: 2, stderr: "Sidehatch reload handler is unavailable in this mode.\n")
         }
 
-        if let bundlePath = bundlePathForVerification, !bundlePath.isEmpty {
+        let hasStagedBundle = FileManager.default.fileExists(
+            atPath: layout.stagedAppBundleURL.appendingPathComponent("Contents").path
+        )
+        if hasStagedBundle {
+            if let stagedErr = Self.verifyInstalledBundleIntegrity(bundlePath: layout.stagedAppBundleURL.path) {
+                let elapsed = Int(Date().timeIntervalSince(started) * 1000)
+                recordAudit(
+                    AuditEntry(
+                        profileId: "system",
+                        tier: .write,
+                        allowed: true,
+                        durationMs: elapsed,
+                        summary: summary,
+                        exitCode: 2,
+                        errorExcerpt: stagedErr
+                    )
+                )
+                return AirlockResponse(ok: false, exitCode: 2, stderr: "Sidehatch reload aborted (staged bundle integrity check failed): \(stagedErr)\n")
+            }
+        } else if let bundlePath = bundlePathForVerification, !bundlePath.isEmpty {
             if let verifyErr = Self.verifyInstalledBundleIntegrity(bundlePath: bundlePath) {
                 let elapsed = Int(Date().timeIntervalSince(started) * 1000)
                 recordAudit(
@@ -732,24 +805,47 @@ public final class ExecutionEngine: @unchecked Sendable {
 
         let remaining = activeRequestsCount
         if remaining > 0 && !payload.force {
+            stateLock.lock()
+            _reloadPendingWhenIdle = true
+            stateLock.unlock()
+
             let elapsed = Int(Date().timeIntervalSince(started) * 1000)
-            let msg = "Sidehatch reload deferred: \(remaining) request(s)/background job(s) still in flight after \(Int(payload.graceSeconds))s. Retry when idle or pass --force."
+            let msg = "Sidehatch reload scheduled for idle drain: \(remaining) request(s)/background job(s) still in flight after \(Int(payload.graceSeconds))s. Daemon will auto-promote staged bundle and hot-reload automatically as soon as active tasks finish."
             recordAudit(
                 AuditEntry(
                     profileId: "system",
                     tier: .write,
                     allowed: true,
                     durationMs: elapsed,
-                    summary: summary,
-                    exitCode: 75,
-                    errorExcerpt: msg
+                    summary: "sidehatch reload (scheduled on idle)",
+                    exitCode: 75
                 )
             )
-            return AirlockResponse(ok: false, exitCode: 75, stderr: msg + "\n")
+            let body = "{\"status\":\"scheduled_when_idle\",\"inFlight\":\(remaining)}\n"
+            return AirlockResponse(ok: false, exitCode: 75, stdout: body, stderr: msg + "\n")
+        }
+
+        if let bundlePath = bundlePathForVerification, !bundlePath.isEmpty {
+            if let promoteErr = layout.promoteStagedBundleIfPresent(to: bundlePath) {
+                let elapsed = Int(Date().timeIntervalSince(started) * 1000)
+                recordAudit(
+                    AuditEntry(
+                        profileId: "system",
+                        tier: .write,
+                        allowed: true,
+                        durationMs: elapsed,
+                        summary: summary,
+                        exitCode: 2,
+                        errorExcerpt: promoteErr
+                    )
+                )
+                return AirlockResponse(ok: false, exitCode: 2, stderr: "Sidehatch reload aborted: \(promoteErr)\n")
+            }
         }
 
         stateLock.lock()
         let alreadyScheduled = _reloadScheduled
+        _reloadPendingWhenIdle = false
         _reloadScheduled = true
         stateLock.unlock()
 
@@ -767,7 +863,6 @@ public final class ExecutionEngine: @unchecked Sendable {
         )
 
         if !alreadyScheduled {
-            // Delay 150ms so AirlockServer finishes writing the JSON response & signaling resp_<reqID>.fifo first.
             DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + .milliseconds(150)) {
                 reloadCallback()
             }

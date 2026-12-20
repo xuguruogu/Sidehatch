@@ -1211,6 +1211,134 @@ func testBuiltinProfileHostMigrationAndBlockedHostAuditDeduplication() throws {
     print("[PASS] testBuiltinProfileHostMigrationAndBlockedHostAuditDeduplication")
 }
 
+func testHeartbeatStderrFallbackBgResumeAndAutoDrainReload() throws {
+    // 1. Heartbeat-only stderr must NOT mask structured JSON or compiler diagnostics on stdout
+    let heartbeatStderr = """
+    [gongfeng mr-wait] elapsed=236s mr=!1490 checks=[fkvsql_patchbuild@MERGE_REQUEST=success,fkvsql@MERGE_REQUEST=pending]
+    [gongfeng mr-wait] elapsed=419s mr=!1490 checks=[fkvsql_patchbuild@MERGE_REQUEST=success,fkvsql@MERGE_REQUEST=pending]
+    """
+    let ciFailedStdout = """
+    {
+      "ok": false,
+      "phase": "blocking_ci_failed",
+      "auto_triage": "TSan SIGBUS in cort::ipc::ShmFrameQueue::tryOpen"
+    }
+    """
+    let smartExcerpt = ProcessRunner.extractErrorExcerpt(stderr: heartbeatStderr, stdout: ciFailedStdout) ?? ""
+    check(smartExcerpt.contains("blocking_ci_failed") && smartExcerpt.contains("ShmFrameQueue"),
+          "extractErrorExcerpt must prefer structured stdout error over heartbeat-only stderr, got: \(smartExcerpt)")
+
+    // 2. exitCode == 75 (bg wait window expired / deferred idle reload) must classify as .succeeded, not .failed(75)
+    let deferredAudit = AuditEntry(profileId: "system", tier: .write, allowed: true, durationMs: 12, summary: "sidehatch reload (scheduled on idle)", exitCode: 75)
+    check(deferredAudit.outcomeKind == .succeeded, "exitCode 75 must map to .succeeded, got \(deferredAudit.outcomeKind)")
+
+    // 3. `bg resume` from failed step (preserving step 1 succeeded) + offline GC safety + auto-drain reload on idle
+    let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("sidehatch-resume-\(UUID().uuidString)", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+    let layout = AirlockLayout(baseDir: tmpDir)
+    let store = SealedPolicyStore(fileURL: tmpDir.appendingPathComponent("sealed.json"), secretBackend: InMemorySecretBackend())
+    let engine = try ExecutionEngine(policyStore: store, layout: layout, autoRecoverDetachedJobs: false)
+    engine.writeValve = .indefinite
+
+    let scriptsDir = tmpDir.appendingPathComponent("scripts", isDirectory: true)
+    try FileManager.default.createDirectory(at: scriptsDir, withIntermediateDirectories: true)
+    let flagFile = tmpDir.appendingPathComponent("step2_fixed.flag")
+    let step1Counter = tmpDir.appendingPathComponent("step1_runs.txt")
+    let multiScript = scriptsDir.appendingPathComponent("multi_release.py")
+    let scriptBody = """
+    import os, sys, time
+    step = sys.argv[1]
+    flag_path = sys.argv[2]
+    cnt_path = sys.argv[3]
+    if step == "s1":
+        n = int(open(cnt_path).read().strip()) + 1 if os.path.exists(cnt_path) else 1
+        open(cnt_path, "w").write(str(n))
+        print("STEP1_OK")
+    elif step == "s2":
+        time.sleep(0.35)
+        if not os.path.exists(flag_path):
+            print('{"ok": false, "error": "code=200077 unclosed ticket"}')
+            sys.exit(2)
+        print("STEP2_DEPLOYED_OK")
+    """
+    try scriptBody.write(to: multiScript, atomically: true, encoding: .utf8)
+    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: multiScript.path)
+
+    try engine.updatePersistentPolicy { data in
+        data.profiles = [
+            CapabilityProfile(
+                id: "rel-prof",
+                displayName: "Release",
+                kind: .proxiedExec,
+                allowedHosts: ["localhost"],
+                allowedDirectories: [scriptsDir.path],
+                enforceChildSandbox: false
+            )
+        ]
+    }
+
+    _ = engine.handle(
+        AirlockRequest(
+            kind: .bg,
+            cwd: tmpDir.path,
+            timeoutSeconds: 10,
+            bg: DetachedJobRequestPayload(
+                action: .start,
+                jobId: "multi-rel-1",
+                steps: [
+                    DetachedJobStepSpec(label: "mr", exec: ExecRequestPayload(executable: "python3", args: [multiScript.path, "s1", flagFile.path, step1Counter.path])),
+                    DetachedJobStepSpec(label: "deploy", exec: ExecRequestPayload(executable: "python3", args: [multiScript.path, "s2", flagFile.path, step1Counter.path]))
+                ]
+            )
+        )
+    )
+    let firstRun = engine.handle(
+        AirlockRequest(kind: .bg, cwd: tmpDir.path, timeoutSeconds: 10, bg: DetachedJobRequestPayload(action: .wait, jobId: "multi-rel-1", waitTimeoutSeconds: 5.0))
+    )
+    check(!firstRun.ok && firstRun.exitCode == 2, "initial run must fail at step 2 with exit 2")
+    check(firstRun.stdout.contains("200077"), "step 2 stdout JSON error must be surfaced in status")
+
+    // Offline GC with huge age must NOT delete recent terminal job or instantiate daemon reaper
+    let pruned0 = DetachedJobManager.pruneCompletedJobsOffline(layout: layout, maxAgeSeconds: 3600)
+    check(pruned0 == 0, "recent failed job must be kept for resume")
+
+    // Mark step 2 bug fixed, resume `multi-rel-1`, and arm a non-forced `reload` while step 2 is in flight!
+    try "fixed".write(to: flagFile, atomically: true, encoding: .utf8)
+    nonisolated(unsafe) var autoReloadFired = false
+    let autoReloadSem = DispatchSemaphore(value: 0)
+    engine.onReloadRequested = {
+        autoReloadFired = true
+        autoReloadSem.signal()
+    }
+
+    let resumeResp = engine.handle(
+        AirlockRequest(kind: .bg, cwd: tmpDir.path, timeoutSeconds: 10, bg: DetachedJobRequestPayload(action: .resume, jobId: "multi-rel-1"))
+    )
+    check(resumeResp.ok, "bg resume must start cleanly: \(resumeResp.stderr)")
+
+    let deferredReload = engine.handle(
+        AirlockRequest(kind: .reload, cwd: tmpDir.path, timeoutSeconds: 5, reload: ReloadRequestPayload(waitForIdle: false, graceSeconds: 0, force: false))
+    )
+    check(deferredReload.exitCode == 75 && deferredReload.stdout.contains("scheduled_when_idle"),
+          "non-forced reload during active bg job must arm scheduled_when_idle (75): \(deferredReload.stdout)")
+    check(engine.isReloadPendingWhenIdle, "engine must mark isReloadPendingWhenIdle == true")
+
+    let resumedWait = engine.handle(
+        AirlockRequest(kind: .bg, cwd: tmpDir.path, timeoutSeconds: 10, bg: DetachedJobRequestPayload(action: .wait, jobId: "multi-rel-1", waitTimeoutSeconds: 5.0, tailLines: 30))
+    )
+    check(resumedWait.ok && resumedWait.exitCode == 0, "resumed job must succeed: \(resumedWait.stdout)")
+    check(resumedWait.stdout.contains("STEP2_DEPLOYED_OK"), "resumed job must execute step 2")
+    let s1Count = try String(contentsOf: step1Counter, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)
+    check(s1Count == "1", "bg resume must skip already-succeeded step 1 (ran \(s1Count) times)")
+
+    check(autoReloadSem.wait(timeout: .now() + .seconds(3)) == .success && autoReloadFired,
+          "scheduled_when_idle reload must fire automatically as soon as detached job finishes")
+    check(engine.recentAudits.contains(where: { $0.profileId == "bg" && $0.summary.contains("multi-rel-1") }),
+          "completed detached job must record terminal bg AuditEntry")
+    print("[PASS] testHeartbeatStderrFallbackBgResumeAndAutoDrainReload")
+}
+
 do {
     testHostMatcherAndGitURLParsing()
     testGitFlagAllowlist()
@@ -1230,7 +1358,8 @@ do {
     try testDetachedBackgroundJobsSurviveClientDisconnectAndHoldPowerAssertion()
     try testKeepAwakeCaffeineModesAndPersistence()
     try testBuiltinProfileHostMigrationAndBlockedHostAuditDeduplication()
-    print("ALL 18 SIDEHATCH TEST SUITES PASSED")
+    try testHeartbeatStderrFallbackBgResumeAndAutoDrainReload()
+    print("ALL 19 SIDEHATCH TEST SUITES PASSED")
 } catch {
     fputs("FAIL: uncaught error: \(error)\n", stderr)
     exit(1)
