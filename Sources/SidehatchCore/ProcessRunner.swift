@@ -912,17 +912,50 @@ public enum ProcessRunner {
         return transientMarkers.contains(where: { lower.contains($0) })
     }
 
+    private static func isPureStructuralDelimiterLine(_ line: String) -> Bool {
+        let stripped = line.trimmingCharacters(in: CharacterSet(charactersIn: "{}[], \t"))
+        return stripped.isEmpty
+    }
+
     public static func extractErrorExcerpt(stderr: String, stdout: String, maxChars: Int = 320) -> String? {
         let source = !stderr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? stderr : stdout
-        let lines = source
+        let nonEmptyLines = source
             .components(separatedBy: .newlines)
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
-        guard !lines.isEmpty else { return nil }
+        guard !nonEmptyLines.isEmpty else { return nil }
+
+        let meaningfulLines = nonEmptyLines.filter { !isPureStructuralDelimiterLine($0) }
+        let lines = meaningfulLines.isEmpty ? nonEmptyLines : meaningfulLines
+
+        let jsonDiagnosticMarkers = [
+            "\"error\"", "\"reason\"", "\"message\"", "\"cause\"",
+            "\"blocked_stage\"", "\"errors\"", "\"iserror\""
+        ]
+        let looksLikeStructuredJSON = nonEmptyLines.first?.hasPrefix("{") == true
+            || nonEmptyLines.last?.hasSuffix("}") == true
+        if looksLikeStructuredJSON {
+            let jsonMatches = lines.filter { ln in
+                let lower = ln.lowercased()
+                if lower == "\"ok\": false," || lower == "\"ok\": false" || lower == "\"ok\":false," || lower == "\"ok\":false" {
+                    return false
+                }
+                return jsonDiagnosticMarkers.contains(where: { lower.contains($0) })
+            }
+            if !jsonMatches.isEmpty {
+                let picked = Array(jsonMatches.prefix(3))
+                let joinedJSON = picked.joined(separator: " | ")
+                if joinedJSON.count <= maxChars {
+                    return joinedJSON
+                }
+                return String(joinedJSON.prefix(maxChars - 1)) + "…"
+            }
+        }
 
         let headlineMarkers = [
             "fatal:", "error:", "ssh:", "kex_exchange_identification",
-            "modulenotfounderror", "runtimeerror", "http ", "connection "
+            "modulenotfounderror", "runtimeerror", "permissionerror",
+            "traceback", "exception", "http ", "connection ", "failed"
         ]
         let tail = Array(lines.suffix(3))
         var selected = tail

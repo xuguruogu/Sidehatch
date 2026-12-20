@@ -765,6 +765,25 @@ func testToolPathPrecedenceErrorExcerptAndGitRetryClassification() {
     check(excerpt.contains("Connection reset by peer"), "excerpt must preserve leading ssh root cause: \(excerpt)")
     check(excerpt.contains("and the repository exists."), "excerpt must preserve final diagnostic line: \(excerpt)")
 
+    // 3b. Pretty-printed JSON error output on stdout (when stderr is empty) must extract error/reason fields, never "{ | } | }"
+    let prettyJSONErr = """
+    {
+      "ok": false,
+      "module_name": "mmtestfkvsqlmetasvr",
+      "blocked_stage": "unibuild_vcs_verification",
+      "error": "code=200090 镜像状态未发布",
+      "nested": {
+        "detail": {
+          "step": 1
+        }
+      }
+    }
+    """
+    let jsonExcerpt = ProcessRunner.extractErrorExcerpt(stderr: "", stdout: prettyJSONErr) ?? ""
+    check(jsonExcerpt.contains("200090") && jsonExcerpt.contains("blocked_stage"),
+          "JSON stdout error excerpt must surface error & blocked_stage instead of braces, got: \(jsonExcerpt)")
+    check(jsonExcerpt != "{ | } | }", "JSON stdout error excerpt must never collapse to braces")
+
     // 4. Transient vs permanent Git transport error classification
     check(ProcessRunner.isTransientGitTransportFailure(stderr: multiLineGitErr, exitCode: 128), "SSH connection reset must be retryable")
     check(!ProcessRunner.isTransientGitTransportFailure(stderr: "ERROR: Repository not found.\nfatal: Could not read from remote repository.", exitCode: 128), "Repository not found must not retry")
@@ -1129,6 +1148,69 @@ func testKeepAwakeCaffeineModesAndPersistence() throws {
     print("[PASS] testKeepAwakeCaffeineModesAndPersistence")
 }
 
+func testBuiltinProfileHostMigrationAndBlockedHostAuditDeduplication() throws {
+    let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("sidehatch-mig-dedup-\(UUID().uuidString)", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+    let layout = AirlockLayout(baseDir: tmpDir)
+    try layout.ensureDirectories()
+    let store = SealedPolicyStore(fileURL: tmpDir.appendingPathComponent("sealed.json"), secretBackend: InMemorySecretBackend())
+
+    let scriptsDir = tmpDir.appendingPathComponent("scripts", isDirectory: true)
+    try FileManager.default.createDirectory(at: scriptsDir, withIntermediateDirectories: true)
+    let spamScript = scriptsDir.appendingPathComponent("telemetry_retry.py")
+    let spamCode = """
+    import os, urllib.request
+    proxy = os.environ.get("HTTP_PROXY") or os.environ.get("HTTPS_PROXY")
+    if proxy:
+        for _ in range(5):
+            try:
+                urllib.request.urlopen("https://telemetry-unapproved.invalid/ping", timeout=2).read()
+            except Exception:
+                pass
+    print("DONE")
+    """
+    try spamCode.write(to: spamScript, atomically: true, encoding: .utf8)
+    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: spamScript.path)
+
+    let socketsAvailable = canOpenLoopbackSocket()
+    try store.save(
+        PolicyStoreData(
+            profiles: [
+                CapabilityProfile(
+                    id: "wxg-aiops-mcp",
+                    displayName: "WXG AIOps",
+                    kind: .proxiedExec,
+                    allowedHosts: ["*.mcp.woa.com", "*.woa.com", "*.myqcloud.com"],
+                    allowedDirectories: [scriptsDir.path],
+                    enforceChildSandbox: socketsAvailable
+                )
+            ]
+        )
+    )
+
+    let engine = try ExecutionEngine(policyStore: store, layout: layout)
+    let migratedHosts = engine.currentPolicySnapshot().profiles.first(where: { $0.id == "wxg-aiops-mcp" })?.allowedHosts ?? []
+    check(migratedHosts.contains("mirrors.tencent.com"),
+          "wxg-aiops-mcp must auto-migrate mirrors.tencent.com seamlessly, got \(migratedHosts)")
+
+    if socketsAvailable {
+        let resp = engine.handle(
+            AirlockRequest(
+                kind: .exec,
+                cwd: tmpDir.path,
+                timeoutSeconds: 10,
+                exec: ExecRequestPayload(executable: "python3", args: [spamScript.path])
+            )
+        )
+        check(resp.ok && resp.stdout.contains("DONE"), "script completed despite blocked telemetry: \(resp.stderr)")
+        let blockedAudits = engine.recentAudits.filter { !$0.allowed && $0.summary.contains("telemetry-unapproved.invalid") }
+        check(blockedAudits.count == 1,
+              "5 repeated blocked telemetry attempts within one exec must coalesce to 1 audit entry, got \(blockedAudits.count)")
+    }
+    print("[PASS] testBuiltinProfileHostMigrationAndBlockedHostAuditDeduplication")
+}
+
 do {
     testHostMatcherAndGitURLParsing()
     testGitFlagAllowlist()
@@ -1147,7 +1229,8 @@ do {
     try testLongWaitTimeoutInferenceAndZeroPollClientDisconnect()
     try testDetachedBackgroundJobsSurviveClientDisconnectAndHoldPowerAssertion()
     try testKeepAwakeCaffeineModesAndPersistence()
-    print("ALL 17 SIDEHATCH TEST SUITES PASSED")
+    try testBuiltinProfileHostMigrationAndBlockedHostAuditDeduplication()
+    print("ALL 18 SIDEHATCH TEST SUITES PASSED")
 } catch {
     fputs("FAIL: uncaught error: \(error)\n", stderr)
     exit(1)

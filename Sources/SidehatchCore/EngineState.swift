@@ -56,7 +56,10 @@ public final class ExecutionEngine: @unchecked Sendable {
         self.policyStore = policyStore
         self.layout = layout
         self.detachedJobs = DetachedJobManager(layout: layout)
-        let loaded = (try? policyStore.load()) ?? PolicyStoreData()
+        var loaded = (try? policyStore.load()) ?? PolicyStoreData()
+        if Self.migrateBuiltinProfileHostsIfNeeded(&loaded) {
+            try? policyStore.save(loaded)
+        }
         self.policyData = loaded
 
         if let explicitMaster = initialMasterActive {
@@ -85,6 +88,24 @@ public final class ExecutionEngine: @unchecked Sendable {
 
         self.syncPowerAssertionFromCurrentState()
         self.scheduleKeepAwakeExpiryIfNeeded()
+    }
+
+    /// Backfills `mirrors.tencent.com` onto already-approved `wxg-aiops-mcp` profiles (which already hold
+    /// `*.woa.com` + `*.myqcloud.com` for Knot/Taihu artifact downloads that 302-redirect to `mirrors.tencent.com`).
+    @discardableResult
+    public static func migrateBuiltinProfileHostsIfNeeded(_ data: inout PolicyStoreData) -> Bool {
+        var changed = false
+        for idx in data.profiles.indices where data.profiles[idx].id == "wxg-aiops-mcp" {
+            let hosts = data.profiles[idx].allowedHosts
+            let lowerSet = Set(hosts.map { $0.lowercased() })
+            if lowerSet.contains("*.woa.com"),
+               lowerSet.contains("*.myqcloud.com"),
+               !lowerSet.contains("mirrors.tencent.com") {
+                data.profiles[idx].allowedHosts.append("mirrors.tencent.com")
+                changed = true
+            }
+        }
+        return changed
     }
 
     private static func hydratePreviouslyApprovedHintsIfNeeded(policyStore: SealedPolicyStore, layout: AirlockLayout) {

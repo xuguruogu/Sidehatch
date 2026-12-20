@@ -127,11 +127,26 @@ extension ExecutionEngine {
         var childEnv = prepared.baseChildEnv
         let profile = prepared.profile
 
+        final class BlockedHostDeduplicator: @unchecked Sendable {
+            private let lock = NSLock()
+            private var seen: Set<String> = []
+
+            func shouldRecord(_ host: String) -> Bool {
+                let key = host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                guard !key.isEmpty else { return false }
+                lock.lock()
+                defer { lock.unlock() }
+                return seen.insert(key).inserted
+            }
+        }
+
         var activeProxy: DomainFenceProxy?
         if profile.enforceChildSandbox {
             let profileIdCopy = profile.id
+            let dedup = BlockedHostDeduplicator()
             do {
                 let proxy = try DomainFenceProxy(allowedHosts: profile.allowedHosts) { [weak self] blockedHost in
+                    guard dedup.shouldRecord(blockedHost) else { return }
                     self?.recordAudit(
                         AuditEntry(
                             profileId: profileIdCopy,
