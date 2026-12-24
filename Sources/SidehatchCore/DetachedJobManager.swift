@@ -3,13 +3,13 @@ import Foundation
 import IOKit.pwr_mgt
 
 /// Native macOS Caffeine / Keep-Awake & Active-Task power assertion manager (`IOKit.pwr_mgt` + `ProcessInfo`).
-/// Replaces standalone `Caffeine.app`: supports both automatic idle-system-sleep prevention during active tasks
-/// and manual/timed Keep-Awake (preventing system sleep and optionally display sleep), with 0% idle overhead.
+/// Replaces standalone `Caffeine.app`: prevents both idle system sleep and (by default) idle display sleep during
+/// manual/timed Keep-Awake as well as active Sidehatch foreground/background tasks, preventing screen-off link drops.
 public final class PowerAssertionManager: @unchecked Sendable {
     private let lock = NSLock()
     private var taskRetainCount: Int = 0
     private var manualSystemAwake: Bool = false
-    private var manualDisplayAwake: Bool = false
+    private var preventDisplaySleepFlag: Bool = true
     private var autoPreventOnTasks: Bool = true
 
     private var systemAssertionID: IOPMAssertionID = IOPMAssertionID(0)
@@ -36,7 +36,9 @@ public final class PowerAssertionManager: @unchecked Sendable {
     public var isDisplaySleepPrevented: Bool {
         lock.lock()
         defer { lock.unlock() }
-        return manualDisplayAwake && (hasDisplayAssertion || activityToken != nil)
+        let wantsSys = manualSystemAwake || (autoPreventOnTasks && taskRetainCount > 0)
+        let wantsDisp = wantsSys && preventDisplaySleepFlag
+        return wantsDisp && (hasDisplayAssertion || activityToken != nil)
     }
 
     public var retainCountValue: Int {
@@ -70,14 +72,14 @@ public final class PowerAssertionManager: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         manualSystemAwake = manualAwake
-        manualDisplayAwake = manualAwake && preventDisplaySleep
+        preventDisplaySleepFlag = preventDisplaySleep
         autoPreventOnTasks = preventDuringTasks
         reconcileAssertionsLocked(reason: reason)
     }
 
     private func reconcileAssertionsLocked(reason: String) {
         let wantSystem = manualSystemAwake || (autoPreventOnTasks && taskRetainCount > 0)
-        let wantDisplay = manualDisplayAwake
+        let wantDisplay = wantSystem && preventDisplaySleepFlag
 
         if wantSystem && !hasSystemAssertion {
             var aid = IOPMAssertionID(0)

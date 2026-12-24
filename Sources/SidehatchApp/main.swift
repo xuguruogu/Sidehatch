@@ -278,7 +278,8 @@ final class SidehatchAppDelegate: NSObject, NSApplicationDelegate {
         switch awake {
         case .off:
             if sleepHeld {
-                awakeSummary = "Keep-Awake: Active while tasks run"
+                let dispNote = engine.isHoldingDisplaySleepAssertion ? "System + Display" : "System Only"
+                awakeSummary = "Keep-Awake: Active while tasks run (\(dispNote))"
             } else {
                 awakeSummary = snap.preventSleepDuringTasks
                     ? "Keep-Awake: Auto on active tasks"
@@ -372,9 +373,11 @@ final class SidehatchAppDelegate: NSObject, NSApplicationDelegate {
         let awakeHeaderTitle: String = {
             switch awake {
             case .off:
-                return engine.isHoldingSleepAssertion
-                    ? "Keep Mac Awake — Active (Task Running)"
-                    : "Keep Mac Awake (Caffeine)"
+                if engine.isHoldingSleepAssertion {
+                    let dispNote = engine.isHoldingDisplaySleepAssertion ? "System + Display" : "System"
+                    return "Keep Mac Awake — Active (\(dispNote))"
+                }
+                return "Keep Mac Awake (Caffeine)"
             case .timed(let until):
                 let secs = max(0, Int(until.timeIntervalSinceNow))
                 return String(format: "Keep Mac Awake — %dm %02ds left", secs / 60, secs % 60)

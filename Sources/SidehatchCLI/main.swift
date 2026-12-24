@@ -1629,7 +1629,14 @@ private func runDirectCLI(args: [String], layout: AirlockLayout) -> Int32 {
            let manifest = try? JSONDecoder().decode(PublicManifest.self, from: data) {
             let queueSuffix = " | Queue: \(manifest.activeRequests) active / \(manifest.queuedRequests) queued (cap \(manifest.maxConcurrentExec))"
             let bgSuffix = manifest.activeBackgroundJobs > 0 ? " | Detached Jobs: \(manifest.activeBackgroundJobs)" : ""
-            let sleepSuffix = manifest.sleepAssertionActive ? " | Anti-Sleep: ON" : ""
+            let sleepSuffix: String
+            if manifest.sleepAssertionActive {
+                sleepSuffix = manifest.displaySleepAssertionActive
+                    ? " | Anti-Sleep: ON (System+Display)"
+                    : " | Anti-Sleep: ON (System)"
+            } else {
+                sleepSuffix = ""
+            }
             let awakeScope = manifest.keepAwakePreventDisplaySleep ? "System+Display" : "System"
             let autoNote = manifest.preventSleepDuringTasks ? "auto-on-tasks" : "manual-only"
             print("Sidehatch Status: \(manifest.masterActive ? "ACTIVE" : "PAUSED") (PID \(manifest.daemonPID)) | Write Valve: \(manifest.writeValve)\(queueSuffix)\(bgSuffix)\(sleepSuffix)")

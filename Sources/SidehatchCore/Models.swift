@@ -374,6 +374,7 @@ public struct PublicManifest: Codable, Equatable, Sendable {
     public var maxConcurrentExec: Int
     public var activeBackgroundJobs: Int
     public var sleepAssertionActive: Bool
+    public var displaySleepAssertionActive: Bool
     public var shimsDirectory: String
     public var binDirectory: String
     public var envScriptPath: String
@@ -393,6 +394,7 @@ public struct PublicManifest: Codable, Equatable, Sendable {
         maxConcurrentExec: Int = 32,
         activeBackgroundJobs: Int = 0,
         sleepAssertionActive: Bool = false,
+        displaySleepAssertionActive: Bool = false,
         shimsDirectory: String,
         binDirectory: String,
         envScriptPath: String,
@@ -411,6 +413,7 @@ public struct PublicManifest: Codable, Equatable, Sendable {
         self.maxConcurrentExec = maxConcurrentExec
         self.activeBackgroundJobs = activeBackgroundJobs
         self.sleepAssertionActive = sleepAssertionActive
+        self.displaySleepAssertionActive = displaySleepAssertionActive
         self.shimsDirectory = shimsDirectory
         self.binDirectory = binDirectory
         self.envScriptPath = envScriptPath
@@ -421,7 +424,7 @@ public struct PublicManifest: Codable, Equatable, Sendable {
         case version, updatedAt, daemonPID, masterActive, writeValve
         case keepAwake, keepAwakePreventDisplaySleep, preventSleepDuringTasks
         case activeRequests, queuedRequests, maxConcurrentExec
-        case activeBackgroundJobs, sleepAssertionActive
+        case activeBackgroundJobs, sleepAssertionActive, displaySleepAssertionActive
         case shimsDirectory, binDirectory, envScriptPath, profiles
     }
 
@@ -440,6 +443,7 @@ public struct PublicManifest: Codable, Equatable, Sendable {
         self.maxConcurrentExec = try c.decodeIfPresent(Int.self, forKey: .maxConcurrentExec) ?? 32
         self.activeBackgroundJobs = try c.decodeIfPresent(Int.self, forKey: .activeBackgroundJobs) ?? 0
         self.sleepAssertionActive = try c.decodeIfPresent(Bool.self, forKey: .sleepAssertionActive) ?? false
+        self.displaySleepAssertionActive = try c.decodeIfPresent(Bool.self, forKey: .displaySleepAssertionActive) ?? false
         self.shimsDirectory = try c.decode(String.self, forKey: .shimsDirectory)
         self.binDirectory = try c.decode(String.self, forKey: .binDirectory)
         self.envScriptPath = try c.decode(String.self, forKey: .envScriptPath)

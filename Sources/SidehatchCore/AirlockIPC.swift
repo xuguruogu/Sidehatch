@@ -935,6 +935,7 @@ public enum ShimManager {
         maxConcurrentExec: Int = AirlockServer.defaultMaxDataConcurrency,
         activeBackgroundJobs: Int = 0,
         sleepAssertionActive: Bool = false,
+        displaySleepAssertionActive: Bool = false,
         layout: AirlockLayout = AirlockLayout(),
         cliBinarySourcePath: String? = nil
     ) throws {
@@ -1010,6 +1011,7 @@ public enum ShimManager {
             maxConcurrentExec: maxConcurrentExec,
             activeBackgroundJobs: activeBackgroundJobs,
             sleepAssertionActive: sleepAssertionActive,
+            displaySleepAssertionActive: displaySleepAssertionActive,
             shimsDirectory: layout.shimsDir.path,
             binDirectory: layout.binDir.path,
             envScriptPath: layout.envScriptURL.path,

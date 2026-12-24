@@ -405,6 +405,7 @@ public final class ExecutionEngine: @unchecked Sendable {
             maxConcurrentExec: qMetrics.maxConcurrency,
             activeBackgroundJobs: detachedJobs.activeJobsCount,
             sleepAssertionActive: powerAssertion.isHeld,
+            displaySleepAssertionActive: powerAssertion.isDisplaySleepPrevented,
             layout: layout,
             cliBinarySourcePath: cliBinaryPathForShims
         )
@@ -599,7 +600,8 @@ public final class ExecutionEngine: @unchecked Sendable {
                 "maxConcurrentExec": qMetrics.maxConcurrency,
                 "activeBackgroundJobs": detachedJobs.activeJobsCount,
                 "reloadPendingWhenIdle": isReloadPendingWhenIdle,
-                "sleepAssertionActive": powerAssertion.isHeld
+                "sleepAssertionActive": powerAssertion.isHeld,
+                "displaySleepAssertionActive": powerAssertion.isDisplaySleepPrevented
             ]
             let data = (try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])) ?? Data()
             return AirlockResponse(ok: true, exitCode: 0, stdout: (String(data: data, encoding: .utf8) ?? "{}") + "\n")
@@ -621,6 +623,7 @@ public final class ExecutionEngine: @unchecked Sendable {
                 maxConcurrentExec: qMetrics.maxConcurrency,
                 activeBackgroundJobs: detachedJobs.activeJobsCount,
                 sleepAssertionActive: powerAssertion.isHeld,
+                displaySleepAssertionActive: powerAssertion.isDisplaySleepPrevented,
                 shimsDirectory: layout.shimsDir.path,
                 binDirectory: layout.binDir.path,
                 envScriptPath: layout.envScriptURL.path,

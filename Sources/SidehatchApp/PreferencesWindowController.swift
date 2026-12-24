@@ -57,7 +57,7 @@ public final class PreferencesWindowController: NSWindowController, NSToolbarDel
         target: nil,
         action: nil
     )
-    private let preventDisplaySleepCheck = NSButton(checkboxWithTitle: "Prevent Display Sleep too when Keep-Awake is ON", target: nil, action: nil)
+    private let preventDisplaySleepCheck = NSButton(checkboxWithTitle: "Also prevent Display Sleep (keep screen awake during Keep-Awake & active tasks)", target: nil, action: nil)
     private let preventSleepDuringTasksCheck = NSButton(checkboxWithTitle: "Auto-prevent Mac sleep while Sidehatch tasks or background pipelines run", target: nil, action: nil)
 
     private let launchAtLoginCheck = NSButton(checkboxWithTitle: "Launch Sidehatch automatically at macOS Login", target: nil, action: nil)

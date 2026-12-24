@@ -885,17 +885,17 @@ func testLongWaitTimeoutInferenceAndZeroPollClientDisconnect() throws {
 }
 
 func testDetachedBackgroundJobsSurviveClientDisconnectAndHoldPowerAssertion() throws {
-    // 1. Reference-counted PowerAssertionManager lifecycle
+    // 1. Reference-counted PowerAssertionManager lifecycle (holds both System + Display assertions by default)
     let pwr = PowerAssertionManager()
-    check(!pwr.isHeld && pwr.retainCountValue == 0, "power assertion initially idle")
+    check(!pwr.isHeld && !pwr.isDisplaySleepPrevented && pwr.retainCountValue == 0, "power assertion initially idle")
     pwr.retain(reason: "unit test outer")
-    check(pwr.isHeld && pwr.retainCountValue == 1, "power assertion held after retain 1")
+    check(pwr.isHeld && pwr.isDisplaySleepPrevented && pwr.retainCountValue == 1, "system + display assertions held after retain 1")
     pwr.retain(reason: "unit test nested")
-    check(pwr.isHeld && pwr.retainCountValue == 2, "power assertion held after retain 2")
+    check(pwr.isHeld && pwr.isDisplaySleepPrevented && pwr.retainCountValue == 2, "system + display assertions held after retain 2")
     pwr.release()
-    check(pwr.isHeld && pwr.retainCountValue == 1, "power assertion still held after first release")
+    check(pwr.isHeld && pwr.isDisplaySleepPrevented && pwr.retainCountValue == 1, "system + display assertions still held after first release")
     pwr.release()
-    check(!pwr.isHeld && pwr.retainCountValue == 0, "power assertion released when retain count returns to 0")
+    check(!pwr.isHeld && !pwr.isDisplaySleepPrevented && pwr.retainCountValue == 0, "system + display assertions released when retain count returns to 0")
 
     // 2. End-to-end daemon-owned detached jobs (`bg`): multi-step pipeline, short-wait 75 without killing job,
     //    policy gate, fail-fast step skip, and explicit `bg cancel`
@@ -981,8 +981,17 @@ func testDetachedBackgroundJobsSurviveClientDisconnectAndHoldPowerAssertion() th
     )
     let startResp = engine.handle(startReq, reqID: "1700000000000_999997_DEADCLIENT")
     check(startResp.ok && startResp.stdout.contains("\"release-pipeline-1\""), "detached job started: \(startResp.stderr)")
-    check(engine.isHoldingSleepAssertion, "engine must hold macOS sleep assertion while detached job is running")
+    check(engine.keepAwake == .off && engine.isHoldingSleepAssertion && engine.isHoldingDisplaySleepAssertion,
+          "Auto-Only active bg job must hold BOTH system and display assertions to prevent screen-off link drops")
     check(engine.activeBackgroundJobsCount == 1, "activeBackgroundJobsCount must equal 1")
+
+    // Toggling --system-only during an active bg job must drop display assertion while keeping system assertion held
+    _ = engine.handle(AirlockRequest(kind: .awake, timeoutSeconds: 5, awake: AwakeRequestPayload(action: .status, preventDisplaySleep: false)))
+    check(engine.isHoldingSleepAssertion && !engine.isHoldingDisplaySleepAssertion,
+          "active bg job under --system-only must hold system assertion without display assertion")
+    _ = engine.handle(AirlockRequest(kind: .awake, timeoutSeconds: 5, awake: AwakeRequestPayload(action: .status, preventDisplaySleep: true)))
+    check(engine.isHoldingSleepAssertion && engine.isHoldingDisplaySleepAssertion,
+          "re-enabling --display during active bg job must immediately re-acquire display assertion")
 
     // Short `bg wait` window (0.2s) expires with exit 75 (`wait_expired: true`) while job keeps running uninterrupted
     let peekWait = AirlockClient.send(
@@ -1012,7 +1021,8 @@ func testDetachedBackgroundJobsSurviveClientDisconnectAndHoldPowerAssertion() th
 
     // Wait briefly for worker defer block to release activity
     Thread.sleep(forTimeInterval: 0.1)
-    check(!engine.isHoldingSleepAssertion && engine.activeRequestsCount == 0, "sleep assertion must release once detached job completes")
+    check(!engine.isHoldingSleepAssertion && !engine.isHoldingDisplaySleepAssertion && engine.activeRequestsCount == 0,
+          "both system and display assertions must release once detached job completes")
 
     // 2c. Multi-step fail-fast: step 1 exits 7 -> step 2 must be marked `skipped` and never executed
     _ = AirlockClient.send(
