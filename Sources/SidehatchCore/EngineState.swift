@@ -32,6 +32,7 @@ public final class ExecutionEngine: @unchecked Sendable {
     public weak var approvalDelegate: ApprovalDelegate?
     public var onStateChanged: (@Sendable () -> Void)?
     public var onReloadRequested: (@Sendable () -> Void)?
+    public var queueMetricsProvider: (@Sendable () -> (activeData: Int, queuedData: Int, maxConcurrency: Int))?
     public var cliBinaryPathForShims: String?
     public var bundlePathForVerification: String?
 
@@ -92,7 +93,7 @@ public final class ExecutionEngine: @unchecked Sendable {
         self.scheduleKeepAwakeExpiryIfNeeded()
 
         if autoRecoverDetachedJobs && self._masterActive {
-            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            PosixThread.detach(name: "sh.bg.recover") { [weak self] in
                 guard let self = self else { return }
                 self.detachedJobs.recoverInterruptedJobsOnStartup(engine: self)
             }
@@ -320,6 +321,14 @@ public final class ExecutionEngine: @unchecked Sendable {
         stateLock.lock(); defer { stateLock.unlock() }; return _activeRequestsCount
     }
 
+    public var queuedRequestsCount: Int {
+        queueMetricsProvider?().queuedData ?? 0
+    }
+
+    public var maxConcurrentExecCount: Int {
+        queueMetricsProvider?().maxConcurrency ?? AirlockServer.defaultMaxDataConcurrency
+    }
+
     public var isReloadPendingWhenIdle: Bool {
         stateLock.lock(); defer { stateLock.unlock() }; return _reloadPendingWhenIdle
     }
@@ -385,11 +394,15 @@ public final class ExecutionEngine: @unchecked Sendable {
     public func publishManifestAndNotify() {
         let snapshot = currentPolicySnapshot()
         let curAwake = keepAwake
+        let qMetrics = queueMetricsProvider?() ?? (activeData: activeRequestsCount, queuedData: 0, maxConcurrency: AirlockServer.defaultMaxDataConcurrency)
         try? ShimManager.syncManifestAndShims(
             policy: snapshot,
             masterActive: masterActive,
             writeValve: writeValve,
             keepAwake: curAwake,
+            activeRequests: activeRequestsCount,
+            queuedRequests: qMetrics.queuedData,
+            maxConcurrentExec: qMetrics.maxConcurrency,
             activeBackgroundJobs: detachedJobs.activeJobsCount,
             sleepAssertionActive: powerAssertion.isHeld,
             layout: layout,
@@ -574,12 +587,16 @@ public final class ExecutionEngine: @unchecked Sendable {
         switch request.kind {
         case .ping:
             let curAwake = keepAwake
+            let qMetrics = queueMetricsProvider?() ?? (activeData: activeRequestsCount, queuedData: 0, maxConcurrency: AirlockServer.defaultMaxDataConcurrency)
             let payload: [String: Any] = [
                 "status": "ok",
                 "pid": ProcessInfo.processInfo.processIdentifier,
                 "masterActive": masterActive,
                 "writeValve": writeValve.manifestLabel(),
                 "keepAwake": curAwake.manifestLabel(),
+                "activeRequests": activeRequestsCount,
+                "queuedRequests": qMetrics.queuedData,
+                "maxConcurrentExec": qMetrics.maxConcurrency,
                 "activeBackgroundJobs": detachedJobs.activeJobsCount,
                 "reloadPendingWhenIdle": isReloadPendingWhenIdle,
                 "sleepAssertionActive": powerAssertion.isHeld
@@ -590,6 +607,7 @@ public final class ExecutionEngine: @unchecked Sendable {
         case .status:
             let snap = currentPolicySnapshot()
             let curAwake = keepAwake
+            let qMetrics = queueMetricsProvider?() ?? (activeData: activeRequestsCount, queuedData: 0, maxConcurrency: AirlockServer.defaultMaxDataConcurrency)
             let summaries = snap.profiles.map { PublicProfileSummary(from: $0, homeDir: PathUtils.realUserHome()) }
             let manifest = PublicManifest(
                 daemonPID: ProcessInfo.processInfo.processIdentifier,
@@ -598,6 +616,9 @@ public final class ExecutionEngine: @unchecked Sendable {
                 keepAwake: curAwake.manifestLabel(),
                 keepAwakePreventDisplaySleep: snap.keepAwakePreventDisplaySleep,
                 preventSleepDuringTasks: snap.preventSleepDuringTasks,
+                activeRequests: activeRequestsCount,
+                queuedRequests: qMetrics.queuedData,
+                maxConcurrentExec: qMetrics.maxConcurrency,
                 activeBackgroundJobs: detachedJobs.activeJobsCount,
                 sleepAssertionActive: powerAssertion.isHeld,
                 shimsDirectory: layout.shimsDir.path,

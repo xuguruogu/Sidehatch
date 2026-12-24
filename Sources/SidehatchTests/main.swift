@@ -1339,6 +1339,279 @@ func testHeartbeatStderrFallbackBgResumeAndAutoDrainReload() throws {
     print("[PASS] testHeartbeatStderrFallbackBgResumeAndAutoDrainReload")
 }
 
+func testThreeLaneFairSchedulerControlPlaneBypassAndDeadClientFastDrop() throws {
+    let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("sidehatch-lanes-\(UUID().uuidString)", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+    let layout = AirlockLayout(baseDir: tmpDir)
+    let store = SealedPolicyStore(fileURL: tmpDir.appendingPathComponent("sealed.json"), secretBackend: InMemorySecretBackend())
+    let engine = try ExecutionEngine(policyStore: store, layout: layout, autoRecoverDetachedJobs: false)
+
+    let slowDir = tmpDir.appendingPathComponent("slow-scripts", isDirectory: true)
+    let fastDir = tmpDir.appendingPathComponent("fast-scripts", isDirectory: true)
+    try FileManager.default.createDirectory(at: slowDir, withIntermediateDirectories: true)
+    try FileManager.default.createDirectory(at: fastDir, withIntermediateDirectories: true)
+
+    let slowScript = slowDir.appendingPathComponent("slow_mcp.py")
+    try """
+    import sys, time
+    dur = float(sys.argv[1]) if len(sys.argv) > 1 else 0.7
+    time.sleep(dur)
+    print("SLOW_OK")
+    """.write(to: slowScript, atomically: true, encoding: .utf8)
+    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: slowScript.path)
+
+    let fastMarker = tmpDir.appendingPathComponent("dead_client_ran.flag")
+    let fastScript = fastDir.appendingPathComponent("fast_ops.py")
+    try """
+    import sys
+    if len(sys.argv) > 1 and sys.argv[1] == "touch":
+        open(sys.argv[2], "w").write("RAN")
+    print("FAST_OK")
+    """.write(to: fastScript, atomically: true, encoding: .utf8)
+    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fastScript.path)
+
+    try engine.updatePersistentPolicy { data in
+        data.profiles = [
+            CapabilityProfile(
+                id: "slow-mcp",
+                displayName: "Slow MCP",
+                kind: .proxiedExec,
+                allowedHosts: ["localhost"],
+                allowedDirectories: [slowDir.path],
+                enforceChildSandbox: false
+            ),
+            CapabilityProfile(
+                id: "fast-ops",
+                displayName: "Fast Ops",
+                kind: .proxiedExec,
+                allowedHosts: ["localhost"],
+                allowedDirectories: [fastDir.path],
+                enforceChildSandbox: false
+            )
+        ]
+    }
+
+    // Total data cap = 4, per-profile cap = 2 -> flooding `slow-mcp` with 6 slow requests leaves 2 slots free for `fast-ops`
+    let server = AirlockServer(
+        layout: layout,
+        maxDataConcurrency: 4,
+        maxPerBucketConcurrency: 2,
+        handlerWithRequestID: { req, reqID in
+            engine.handle(req, reqID: reqID)
+        }
+    )
+    engine.queueMetricsProvider = { [weak server] in
+        server?.queueMetricsSnapshot() ?? (0, 0, 4)
+    }
+    try server.start()
+    defer { server.stop() }
+
+    let floodGroup = DispatchGroup()
+    let resLock = NSLock()
+    nonisolated(unsafe) var slowSucceeded = 0
+    for _ in 0..<6 {
+        floodGroup.enter()
+        PosixThread.detach(name: "test.flood.slow") {
+            let r = AirlockClient.send(
+                AirlockRequest(
+                    kind: .exec,
+                    cwd: tmpDir.path,
+                    timeoutSeconds: 15,
+                    exec: ExecRequestPayload(profileId: "slow-mcp", executable: "python3", args: [slowScript.path, "0.65"])
+                ),
+                layout: layout
+            )
+            if r.ok && r.stdout.contains("SLOW_OK") {
+                resLock.lock()
+                slowSucceeded += 1
+                resLock.unlock()
+            }
+            floodGroup.leave()
+        }
+    }
+
+    // Give the 6 flooded requests 150ms to claim & fill `slow-mcp`'s 2 slots + queue 4 items
+    Thread.sleep(forTimeInterval: 0.16)
+
+    // 1. Control-plane requests (`ping`, `status`, `bg list`) MUST bypass the queued data plane immediately (< 0.35s)
+    let ctrlStart = Date()
+    let pingResp = AirlockClient.send(AirlockRequest(kind: .ping, timeoutSeconds: 3), layout: layout)
+    let statusResp = AirlockClient.send(AirlockRequest(kind: .status, timeoutSeconds: 3), layout: layout)
+    let bgListResp = AirlockClient.send(
+        AirlockRequest(kind: .bg, cwd: tmpDir.path, timeoutSeconds: 3, bg: DetachedJobRequestPayload(action: .list)),
+        layout: layout
+    )
+    let ctrlElapsed = Date().timeIntervalSince(ctrlStart)
+    check(pingResp.ok && statusResp.ok && bgListResp.ok, "control plane calls failed under data-plane flood")
+    check(ctrlElapsed < 0.45, "control plane must respond immediately despite queued slow execs, took \(ctrlElapsed)s")
+    if let sData = statusResp.stdout.data(using: .utf8),
+       let manifest = try? JSONDecoder().decode(PublicManifest.self, from: sData) {
+        check(manifest.queuedRequests >= 2, "manifest must surface queuedRequests >= 2 during flood, got \(manifest.queuedRequests)")
+        check(manifest.maxConcurrentExec == 4, "manifest must surface maxConcurrentExec == 4")
+    } else {
+        check(false, "failed decoding PublicManifest from status")
+    }
+
+    // 2. Sibling profile (`fast-ops`) MUST NOT suffer head-of-line blocking behind `slow-mcp`'s 4 queued items
+    let fastStart = Date()
+    let fastResp = AirlockClient.send(
+        AirlockRequest(
+            kind: .exec,
+            cwd: tmpDir.path,
+            timeoutSeconds: 5,
+            exec: ExecRequestPayload(profileId: "fast-ops", executable: "python3", args: [fastScript.path])
+        ),
+        layout: layout
+    )
+    let fastElapsed = Date().timeIntervalSince(fastStart)
+    check(fastResp.ok && fastResp.stdout.contains("FAST_OK"), "fast-ops failed: \(fastResp.stderr)")
+    check(fastElapsed < 0.55, "fast-ops must bypass slow-mcp queue via reserved fair slots, took \(fastElapsed)s")
+
+    // 3. Dead-client request (`PID 999996`) enqueued directly into `requests/` must be dropped with exit 130 without spawning subprocess
+    let deadReqID = "1799999999999_999996_DEADQUEUE1"
+    let deadReq = AirlockRequest(
+        kind: .exec,
+        cwd: tmpDir.path,
+        timeoutSeconds: 10,
+        exec: ExecRequestPayload(profileId: "fast-ops", executable: "python3", args: [fastScript.path, "touch", fastMarker.path])
+    )
+    let deadTmp = layout.requestsDir.appendingPathComponent(".\(deadReqID).json.tmp")
+    let deadDst = layout.requestsDir.appendingPathComponent("\(deadReqID).json")
+    try JSONEncoder().encode(deadReq).write(to: deadTmp)
+    _ = Darwin.rename(deadTmp.path, deadDst.path)
+    let nfd = Darwin.open(layout.notifyFIFO.path, O_WRONLY | O_NONBLOCK)
+    if nfd >= 0 {
+        var nl: UInt8 = 0x0a
+        _ = Darwin.write(nfd, &nl, 1)
+        Darwin.close(nfd)
+    }
+
+    let deadRespURL = layout.responsesDir.appendingPathComponent("\(deadReqID).json")
+    let deadWaitDeadline = Date().addingTimeInterval(2.0)
+    var deadResp: AirlockResponse?
+    while Date() < deadWaitDeadline {
+        if let d = try? Data(contentsOf: deadRespURL),
+           let decoded = try? JSONDecoder().decode(AirlockResponse.self, from: d) {
+            deadResp = decoded
+            break
+        }
+        Thread.sleep(forTimeInterval: 0.03)
+    }
+    check(deadResp?.exitCode == 130, "dead client request must be fast-dropped with exitCode 130, got \(String(describing: deadResp))")
+    check(!FileManager.default.fileExists(atPath: fastMarker.path), "dead client fast-drop must never spawn target python script")
+
+    // 4. All 6 flooded `slow-mcp` requests must finish cleanly with 0 starvation
+    check(floodGroup.wait(timeout: .now() + .seconds(10)) == .success, "flooded slow-mcp requests timed out")
+    check(slowSucceeded == 6, "expected all 6 slow-mcp requests to succeed, got \(slowSucceeded)")
+
+    // 5. If loopback sockets are available, stress single-thread `poll()` DomainFenceProxy full-duplex tunneling under concurrency
+    if canOpenLoopbackSocket() {
+        let upFD = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+        check(upFD >= 0, "upstream echo socket")
+        defer { if upFD >= 0 { Darwin.close(upFD) } }
+        var yes: Int32 = 1
+        setsockopt(upFD, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
+        var upAddr = sockaddr_in()
+        upAddr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        upAddr.sin_family = sa_family_t(AF_INET)
+        upAddr.sin_port = 0
+        upAddr.sin_addr.s_addr = inet_addr("127.0.0.1")
+        let brc = withUnsafePointer(to: &upAddr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.bind(upFD, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        check(brc == 0 && Darwin.listen(upFD, 64) == 0, "bind/listen upstream echo")
+        var bound = sockaddr_in()
+        var bLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+        _ = withUnsafeMutablePointer(to: &bound) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.getsockname(upFD, $0, &bLen)
+            }
+        }
+        let upPort = UInt16(bigEndian: bound.sin_port)
+
+        PosixThread.detach(name: "test.echo.accept") {
+            while true {
+                var ca = sockaddr_in()
+                var cl = socklen_t(MemoryLayout<sockaddr_in>.size)
+                let cfd = withUnsafeMutablePointer(to: &ca) {
+                    $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                        Darwin.accept(upFD, $0, &cl)
+                    }
+                }
+                if cfd < 0 { break }
+                PosixThread.detach(name: "test.echo.conn") {
+                    var buf = [UInt8](repeating: 0, count: 4096)
+                    while true {
+                        let n = Darwin.read(cfd, &buf, buf.count)
+                        if n <= 0 { break }
+                        _ = Darwin.write(cfd, &buf, n)
+                    }
+                    Darwin.close(cfd)
+                }
+            }
+        }
+
+        let proxy = try DomainFenceProxy(allowedHosts: ["127.0.0.1"])
+        defer {
+            proxy.stop()
+            Darwin.shutdown(upFD, SHUT_RDWR)
+        }
+
+        let proxyGroup = DispatchGroup()
+        nonisolated(unsafe) var tunnelOK = 0
+        let tLock = NSLock()
+        for k in 0..<24 {
+            proxyGroup.enter()
+            PosixThread.detach(name: "test.proxy.client.\(k)") {
+                defer { proxyGroup.leave() }
+                let cfd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+                guard cfd >= 0 else { return }
+                defer { Darwin.close(cfd) }
+                var pa = sockaddr_in()
+                pa.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+                pa.sin_family = sa_family_t(AF_INET)
+                pa.sin_port = proxy.port.bigEndian
+                pa.sin_addr.s_addr = inet_addr("127.0.0.1")
+                let crc = withUnsafePointer(to: &pa) {
+                    $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                        Darwin.connect(cfd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                    }
+                }
+                guard crc == 0 else { return }
+                let connectReq = "CONNECT 127.0.0.1:\(upPort) HTTP/1.1\r\nHost: 127.0.0.1:\(upPort)\r\n\r\n"
+                _ = connectReq.withCString { Darwin.write(cfd, $0, strlen($0)) }
+                var hbuf = [UInt8](repeating: 0, count: 256)
+                let hn = Darwin.read(cfd, &hbuf, hbuf.count)
+                guard hn > 0, (String(bytes: hbuf[..<hn], encoding: .utf8) ?? "").contains("200") else { return }
+
+                let payload = "PING_PAYLOAD_\(k)_" + String(repeating: "X", count: 512)
+                _ = payload.withCString { Darwin.write(cfd, $0, strlen($0)) }
+                Darwin.shutdown(cfd, SHUT_WR)
+
+                var echoed = Data()
+                var rbuf = [UInt8](repeating: 0, count: 1024)
+                while true {
+                    let rn = Darwin.read(cfd, &rbuf, rbuf.count)
+                    if rn <= 0 { break }
+                    echoed.append(rbuf, count: rn)
+                }
+                if String(data: echoed, encoding: .utf8) == payload {
+                    tLock.lock()
+                    tunnelOK += 1
+                    tLock.unlock()
+                }
+            }
+        }
+        check(proxyGroup.wait(timeout: .now() + .seconds(8)) == .success, "concurrent DomainFenceProxy tunnels timed out")
+        check(tunnelOK == 24, "expected 24/24 concurrent CONNECT tunnels to echo cleanly, got \(tunnelOK)")
+    }
+
+    print("[PASS] testThreeLaneFairSchedulerControlPlaneBypassAndDeadClientFastDrop")
+}
+
 do {
     testHostMatcherAndGitURLParsing()
     testGitFlagAllowlist()
@@ -1359,7 +1632,8 @@ do {
     try testKeepAwakeCaffeineModesAndPersistence()
     try testBuiltinProfileHostMigrationAndBlockedHostAuditDeduplication()
     try testHeartbeatStderrFallbackBgResumeAndAutoDrainReload()
-    print("ALL 19 SIDEHATCH TEST SUITES PASSED")
+    try testThreeLaneFairSchedulerControlPlaneBypassAndDeadClientFastDrop()
+    print("ALL 20 SIDEHATCH TEST SUITES PASSED")
 } catch {
     fputs("FAIL: uncaught error: \(error)\n", stderr)
     exit(1)

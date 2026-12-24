@@ -13,6 +13,7 @@ final class SidehatchAppDelegate: NSObject, NSApplicationDelegate {
     private var auditWindowController: AuditWindowController?
     private var preferencesWindowController: PreferencesWindowController?
     private var countdownTimer: Timer?
+    private var stateRefreshCoalescedPending = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.applicationIconImage = IconRenderer.fullColorAppIcon()
@@ -51,7 +52,7 @@ final class SidehatchAppDelegate: NSObject, NSApplicationDelegate {
 
         engine.onStateChanged = { @Sendable [weak self] in
             Task { @MainActor in
-                self?.handleEngineStateChanged()
+                self?.scheduleCoalescedStateRefresh()
             }
         }
         engine.onReloadRequested = { @Sendable [weak self] in
@@ -59,12 +60,16 @@ final class SidehatchAppDelegate: NSObject, NSApplicationDelegate {
                 self?.restartApp()
             }
         }
-        engine.publishManifestAndNotify()
 
         let activeEngine = self.engine!
-        server = AirlockServer(layout: layout, handlerWithRequestID: { req, reqID in
+        let airlockServer = AirlockServer(layout: layout, handlerWithRequestID: { req, reqID in
             activeEngine.handle(req, reqID: reqID)
         })
+        self.server = airlockServer
+        engine.queueMetricsProvider = { @Sendable [weak airlockServer] in
+            airlockServer?.queueMetricsSnapshot() ?? (0, 0, AirlockServer.defaultMaxDataConcurrency)
+        }
+        engine.publishManifestAndNotify()
 
         do {
             try server.start()
@@ -201,6 +206,16 @@ final class SidehatchAppDelegate: NSObject, NSApplicationDelegate {
         statusItem.menu = nil
     }
 
+    private func scheduleCoalescedStateRefresh() {
+        guard !stateRefreshCoalescedPending else { return }
+        stateRefreshCoalescedPending = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(100)) { [weak self] in
+            guard let self = self else { return }
+            self.stateRefreshCoalescedPending = false
+            self.handleEngineStateChanged()
+        }
+    }
+
     private func handleEngineStateChanged() {
         refreshStatusAppearance()
         if let auditWin = auditWindowController, auditWin.window?.isVisible == true {
@@ -218,6 +233,7 @@ final class SidehatchAppDelegate: NSObject, NSApplicationDelegate {
         let valve = engine.writeValve
         let awake = engine.keepAwake
         let inflight = engine.activeRequestsCount
+        let queued = engine.queuedRequestsCount
         let bgCount = engine.activeBackgroundJobsCount
         let sleepHeld = engine.isHoldingSleepAssertion
 
@@ -228,12 +244,13 @@ final class SidehatchAppDelegate: NSObject, NSApplicationDelegate {
         if !active {
             iconMode = .paused
             stateDescription = "Paused"
-        } else if inflight > 0 {
+        } else if inflight > 0 || queued > 0 {
             iconMode = .busy
+            let queuePart = queued > 0 ? ", \(queued) queued" : ""
             if bgCount > 0 {
-                stateDescription = "Active (\(inflight) active / \(bgCount) bg)"
+                stateDescription = "Active (\(inflight) active\(queuePart) / \(bgCount) bg)"
             } else {
-                stateDescription = "Active (Processing \(inflight) request\(inflight == 1 ? "" : "s"))"
+                stateDescription = "Active (\(inflight) active\(queuePart))"
             }
         } else {
             switch valve {
@@ -803,7 +820,7 @@ final class SidehatchAppDelegate: NSObject, NSApplicationDelegate {
         }
 
         let activeEngine = self.engine!
-        DispatchQueue.global(qos: .userInitiated).async {
+        PosixThread.detach(name: "sh.proposal.import") {
             let resp = activeEngine.handleProposal(proposal)
             if archiveOnFinish && resp.ok {
                 let archived = url.deletingLastPathComponent().appendingPathComponent("bootstrap-proposal.imported.json")

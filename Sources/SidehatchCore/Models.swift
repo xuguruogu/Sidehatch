@@ -369,6 +369,9 @@ public struct PublicManifest: Codable, Equatable, Sendable {
     public var keepAwake: String
     public var keepAwakePreventDisplaySleep: Bool
     public var preventSleepDuringTasks: Bool
+    public var activeRequests: Int
+    public var queuedRequests: Int
+    public var maxConcurrentExec: Int
     public var activeBackgroundJobs: Int
     public var sleepAssertionActive: Bool
     public var shimsDirectory: String
@@ -385,6 +388,9 @@ public struct PublicManifest: Codable, Equatable, Sendable {
         keepAwake: String = "off",
         keepAwakePreventDisplaySleep: Bool = true,
         preventSleepDuringTasks: Bool = true,
+        activeRequests: Int = 0,
+        queuedRequests: Int = 0,
+        maxConcurrentExec: Int = 32,
         activeBackgroundJobs: Int = 0,
         sleepAssertionActive: Bool = false,
         shimsDirectory: String,
@@ -400,6 +406,9 @@ public struct PublicManifest: Codable, Equatable, Sendable {
         self.keepAwake = keepAwake
         self.keepAwakePreventDisplaySleep = keepAwakePreventDisplaySleep
         self.preventSleepDuringTasks = preventSleepDuringTasks
+        self.activeRequests = activeRequests
+        self.queuedRequests = queuedRequests
+        self.maxConcurrentExec = maxConcurrentExec
         self.activeBackgroundJobs = activeBackgroundJobs
         self.sleepAssertionActive = sleepAssertionActive
         self.shimsDirectory = shimsDirectory
@@ -411,6 +420,7 @@ public struct PublicManifest: Codable, Equatable, Sendable {
     enum CodingKeys: String, CodingKey {
         case version, updatedAt, daemonPID, masterActive, writeValve
         case keepAwake, keepAwakePreventDisplaySleep, preventSleepDuringTasks
+        case activeRequests, queuedRequests, maxConcurrentExec
         case activeBackgroundJobs, sleepAssertionActive
         case shimsDirectory, binDirectory, envScriptPath, profiles
     }
@@ -425,6 +435,9 @@ public struct PublicManifest: Codable, Equatable, Sendable {
         self.keepAwake = try c.decodeIfPresent(String.self, forKey: .keepAwake) ?? "off"
         self.keepAwakePreventDisplaySleep = try c.decodeIfPresent(Bool.self, forKey: .keepAwakePreventDisplaySleep) ?? true
         self.preventSleepDuringTasks = try c.decodeIfPresent(Bool.self, forKey: .preventSleepDuringTasks) ?? true
+        self.activeRequests = try c.decodeIfPresent(Int.self, forKey: .activeRequests) ?? 0
+        self.queuedRequests = try c.decodeIfPresent(Int.self, forKey: .queuedRequests) ?? 0
+        self.maxConcurrentExec = try c.decodeIfPresent(Int.self, forKey: .maxConcurrentExec) ?? 32
         self.activeBackgroundJobs = try c.decodeIfPresent(Int.self, forKey: .activeBackgroundJobs) ?? 0
         self.sleepAssertionActive = try c.decodeIfPresent(Bool.self, forKey: .sleepAssertionActive) ?? false
         self.shimsDirectory = try c.decode(String.self, forKey: .shimsDirectory)

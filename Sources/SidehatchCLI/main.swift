@@ -1227,6 +1227,143 @@ private func runWaitCommand(rest: [String], cwd: String, layout: AirlockLayout) 
     return overallExit
 }
 
+private func isLocalPIDAlive(_ pid: Int32) -> Bool {
+    guard pid > 1 else { return false }
+    if Darwin.kill(pid, 0) == 0 { return true }
+    return errno == EPERM
+}
+
+private func detectManifestDaemonPID(layout: AirlockLayout) -> Int32? {
+    guard let manifest = ShimDispatcher.loadManifest(layout: layout), manifest.daemonPID > 1 else {
+        return nil
+    }
+    return isLocalPIDAlive(manifest.daemonPID) ? manifest.daemonPID : nil
+}
+
+private func hasNonAutoResumableRunningBgJobs(layout: AirlockLayout) -> Bool {
+    guard let dirs = try? FileManager.default.contentsOfDirectory(at: layout.jobsDir, includingPropertiesForKeys: nil) else {
+        return false
+    }
+    let dec = JSONDecoder()
+    for dir in dirs {
+        let sfile = dir.appendingPathComponent("status.json")
+        guard let sdata = try? Data(contentsOf: sfile),
+              let rec = try? dec.decode(DetachedJobStatusRecord.self, from: sdata),
+              rec.state == "running" else {
+            continue
+        }
+        let specFile = dir.appendingPathComponent("spec.json")
+        if let spData = try? Data(contentsOf: specFile),
+           let spec = try? dec.decode(DetachedJobSavedSpec.self, from: spData),
+           spec.autoResumeOnRestart {
+            continue
+        }
+        return true
+    }
+    return false
+}
+
+private func spawnInstalledDaemonBundle(bundlePath: String) {
+    let openBin = "/usr/bin/open"
+    if FileManager.default.isExecutableFile(atPath: openBin) {
+        let openRes = ProcessRunner.runSubprocess(
+            executable: openBin,
+            args: ["-n", bundlePath, "--args", "--replace"],
+            cwd: nil,
+            env: ProcessRunner.buildHostEnvironment(envFiles: []),
+            timeout: 10
+        )
+        if openRes.exitCode == 0 {
+            return
+        }
+    }
+
+    let execPath = URL(fileURLWithPath: bundlePath, isDirectory: true)
+        .appendingPathComponent("Contents/MacOS/SidehatchApp").path
+    guard FileManager.default.isExecutableFile(atPath: execPath) else { return }
+
+    var attr: posix_spawnattr_t? = nil
+    posix_spawnattr_init(&attr)
+    defer { posix_spawnattr_destroy(&attr) }
+    posix_spawnattr_setflags(&attr, Int16(POSIX_SPAWN_SETSID))
+
+    var actions: posix_spawn_file_actions_t? = nil
+    posix_spawn_file_actions_init(&actions)
+    defer { posix_spawn_file_actions_destroy(&actions) }
+    let devNull = Darwin.open("/dev/null", O_RDWR)
+    if devNull >= 0 {
+        posix_spawn_file_actions_adddup2(&actions, devNull, STDIN_FILENO)
+        posix_spawn_file_actions_adddup2(&actions, devNull, STDOUT_FILENO)
+        posix_spawn_file_actions_adddup2(&actions, devNull, STDERR_FILENO)
+        if devNull > STDERR_FILENO {
+            posix_spawn_file_actions_addclose(&actions, devNull)
+        }
+    }
+
+    let argv: [UnsafeMutablePointer<CChar>?] = [strdup(execPath), strdup("--replace"), nil]
+    defer { for p in argv { if let p = p { free(p) } } }
+
+    let envMap = ProcessRunner.buildHostEnvironment(envFiles: [])
+    let envp: [UnsafeMutablePointer<CChar>?] = envMap.map { strdup("\($0.key)=\($0.value)") } + [nil]
+    defer { for p in envp { if let p = p { free(p) } } }
+
+    var pid: pid_t = 0
+    _ = execPath.withCString { cPath in
+        argv.withUnsafeBufferPointer { aBuf in
+            envp.withUnsafeBufferPointer { eBuf in
+                Darwin.posix_spawn(&pid, cPath, &actions, &attr, aBuf.baseAddress, eBuf.baseAddress)
+            }
+        }
+    }
+    if devNull >= 0 { Darwin.close(devNull) }
+}
+
+/// Out-of-band recovery hot-restart used when an older pre-fix daemon's IPC worker pool is wedged (`exitCode == 124`).
+private func recoverAndRestartWedgedDaemon(wedgedPID: Int32, force: Bool, layout: AirlockLayout) -> Result<Int32, AirlockResponse> {
+    if !force && hasNonAutoResumableRunningBgJobs(layout: layout) {
+        return .failure(
+            AirlockResponse(
+                ok: false,
+                exitCode: 75,
+                stderr: "Sidehatch reload: daemon PID \(wedgedPID) timed out on IPC and non-resumable bg jobs are active; pass --force to force restart.\n"
+            )
+        )
+    }
+
+    let installedAppPath = URL(fileURLWithPath: PathUtils.realUserHome(), isDirectory: true)
+        .appendingPathComponent("Applications/Sidehatch.app", isDirectory: true).path
+
+    if wedgedPID > 1 && isLocalPIDAlive(wedgedPID) {
+        _ = Darwin.kill(wedgedPID, SIGTERM)
+        let termDeadline = Date().addingTimeInterval(2.5)
+        while Date() < termDeadline && isLocalPIDAlive(wedgedPID) {
+            Thread.sleep(forTimeInterval: 0.08)
+        }
+        if isLocalPIDAlive(wedgedPID) {
+            _ = Darwin.kill(wedgedPID, SIGKILL)
+            let killDeadline = Date().addingTimeInterval(1.0)
+            while Date() < killDeadline && isLocalPIDAlive(wedgedPID) {
+                Thread.sleep(forTimeInterval: 0.05)
+            }
+        }
+    }
+
+    if let promoteErr = layout.promoteStagedBundleIfPresent(to: installedAppPath) {
+        return .failure(
+            AirlockResponse(ok: false, exitCode: 2, stderr: "Sidehatch out-of-band reload aborted: \(promoteErr)\n")
+        )
+    }
+
+    guard FileManager.default.fileExists(atPath: URL(fileURLWithPath: installedAppPath).appendingPathComponent("Contents/MacOS/SidehatchApp").path) else {
+        return .failure(
+            AirlockResponse(ok: false, exitCode: AirlockClient.exitDaemonUnavailable, stderr: "Sidehatch reload: installed bundle not found at \(installedAppPath).\n")
+        )
+    }
+
+    spawnInstalledDaemonBundle(bundlePath: installedAppPath)
+    return .success(wedgedPID)
+}
+
 private func runReloadCommand(rest: [String], cwd: String, layout: AirlockLayout) -> Int32 {
     var graceSeconds: Double = 30.0
     var waitForIdle = true
@@ -1260,11 +1397,13 @@ private func runReloadCommand(rest: [String], cwd: String, layout: AirlockLayout
         }
     }
 
+    let preReloadManifestPID = detectManifestDaemonPID(layout: layout)
     let payload = ReloadRequestPayload(waitForIdle: waitForIdle, graceSeconds: graceSeconds, force: force)
+    let ipcTimeout = force ? 8.0 : max(10.0, min(20.0, graceSeconds + 10.0))
     let req = AirlockRequest(
         kind: .reload,
         cwd: cwd,
-        timeoutSeconds: max(15.0, graceSeconds + 15.0),
+        timeoutSeconds: ipcTimeout,
         reload: payload
     )
     let resp = AirlockClient.send(req, layout: layout)
@@ -1276,12 +1415,25 @@ private func runReloadCommand(rest: [String], cwd: String, layout: AirlockLayout
         }
         return 75
     }
-    guard resp.exitCode == 0 else {
+
+    var oldPID: Int32 = -1
+    if resp.exitCode == 0 {
+        oldPID = parsePingPID(resp.stdout) ?? (preReloadManifestPID ?? -1)
+    } else if resp.exitCode == 124, let wedgedPID = preReloadManifestPID ?? detectManifestDaemonPID(layout: layout) {
+        if !jsonOut {
+            fputs("[sidehatch reload] Daemon PID \(wedgedPID) is unresponsive on IPC (wedged queue); performing out-of-band safe hot-restart ...\n", stderr)
+        }
+        switch recoverAndRestartWedgedDaemon(wedgedPID: wedgedPID, force: force, layout: layout) {
+        case .failure(let errResp):
+            return emitAndReturn(errResp)
+        case .success(let recoveredOldPID):
+            oldPID = recoveredOldPID
+        }
+    } else {
         return emitAndReturn(resp)
     }
 
-    let oldPID = parsePingPID(resp.stdout) ?? -1
-    let verifyDeadline = Date().addingTimeInterval(12.0)
+    let verifyDeadline = Date().addingTimeInterval(15.0)
     var newPID: Int32?
 
     Thread.sleep(forTimeInterval: 0.35)
@@ -1299,7 +1451,7 @@ private func runReloadCommand(rest: [String], cwd: String, layout: AirlockLayout
     }
 
     guard let verifiedPID = newPID else {
-        fputs("sidehatch reload: replacement daemon did not respond within 12s after oldPID=\(oldPID) exited.\n", stderr)
+        fputs("sidehatch reload: replacement daemon did not respond within 15s after oldPID=\(oldPID) exited.\n", stderr)
         return AirlockClient.exitDaemonUnavailable
     }
 
@@ -1402,8 +1554,9 @@ private func runSelfUpdateCommand(rest: [String], cwd: String, layout: AirlockLa
     }
 
     let livePing = AirlockClient.send(AirlockRequest(kind: .ping, timeoutSeconds: 2.0), layout: layout, claimTimeoutSeconds: 1.0)
-    let daemonIsLive = (livePing.exitCode == 0)
-    let makeTarget = (daemonIsLive && !force) ? "stage" : "install"
+    let manifestDaemonPID = detectManifestDaemonPID(layout: layout)
+    let daemonIsLive = (livePing.exitCode == 0) || (manifestDaemonPID != nil)
+    let makeTarget = daemonIsLive ? "stage" : "install"
     print("[sidehatch self-update] 2/3 Building & signing Sidehatch.app (\(makeTarget)) + CLI shims ...")
     let installRes = ProcessRunner.runSubprocess(
         executable: makeBin,
@@ -1474,11 +1627,12 @@ private func runDirectCLI(args: [String], layout: AirlockLayout) -> Int32 {
         }
         if let data = resp.stdout.data(using: .utf8),
            let manifest = try? JSONDecoder().decode(PublicManifest.self, from: data) {
+            let queueSuffix = " | Queue: \(manifest.activeRequests) active / \(manifest.queuedRequests) queued (cap \(manifest.maxConcurrentExec))"
             let bgSuffix = manifest.activeBackgroundJobs > 0 ? " | Detached Jobs: \(manifest.activeBackgroundJobs)" : ""
             let sleepSuffix = manifest.sleepAssertionActive ? " | Anti-Sleep: ON" : ""
             let awakeScope = manifest.keepAwakePreventDisplaySleep ? "System+Display" : "System"
             let autoNote = manifest.preventSleepDuringTasks ? "auto-on-tasks" : "manual-only"
-            print("Sidehatch Status: \(manifest.masterActive ? "ACTIVE" : "PAUSED") (PID \(manifest.daemonPID)) | Write Valve: \(manifest.writeValve)\(bgSuffix)\(sleepSuffix)")
+            print("Sidehatch Status: \(manifest.masterActive ? "ACTIVE" : "PAUSED") (PID \(manifest.daemonPID)) | Write Valve: \(manifest.writeValve)\(queueSuffix)\(bgSuffix)\(sleepSuffix)")
             print("Keep Mac Awake  : \(manifest.keepAwake) (\(awakeScope), \(autoNote))")
             print("Env Shim Script : source \(manifest.envScriptPath)")
             print("Profiles (\(manifest.profiles.count)):")

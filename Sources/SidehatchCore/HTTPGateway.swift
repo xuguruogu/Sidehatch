@@ -110,7 +110,9 @@ public enum HTTPGateway {
         allowedHosts: [String],
         timeout: Double
     ) -> (response: AirlockResponse, statusCode: Int) {
-        var req = URLRequest(url: url, timeoutInterval: max(5.0, min(600.0, timeout)))
+        let clampedTimeout = max(5.0, min(600.0, timeout))
+        let deadline = Date().addingTimeInterval(clampedTimeout)
+        var req = URLRequest(url: url, timeoutInterval: clampedTimeout)
         req.httpMethod = method.uppercased()
         for (k, v) in headers {
             req.setValue(v, forHTTPHeaderField: k)
@@ -125,12 +127,19 @@ public enum HTTPGateway {
             req.setValue(auth.value, forHTTPHeaderField: auth.name)
         }
 
-        // First try using standard system settings; if a local proxy intercepts internal TLS and causes a TLS/connect failure, retry direct.
+        // First try using standard system settings; only retry direct on fast proxy/TLS connect failures
+        // (never double-wait when the first attempt already hit a timeout).
         var attempt = executeOnce(request: req, allowedHosts: allowedHosts, customHeaderName: authHeader?.name, bypassSystemProxy: false)
-        if attempt.error != nil {
-            let directAttempt = executeOnce(request: req, allowedHosts: allowedHosts, customHeaderName: authHeader?.name, bypassSystemProxy: true)
-            if directAttempt.error == nil || directAttempt.response != nil {
-                attempt = directAttempt
+        if let firstErr = attempt.error as NSError? {
+            let isTimedOut = (firstErr.domain == NSURLErrorDomain && firstErr.code == NSURLErrorTimedOut)
+            let remaining = deadline.timeIntervalSinceNow
+            if !isTimedOut && remaining >= 2.0 {
+                var retryReq = req
+                retryReq.timeoutInterval = max(2.0, remaining)
+                let directAttempt = executeOnce(request: retryReq, allowedHosts: allowedHosts, customHeaderName: authHeader?.name, bypassSystemProxy: true)
+                if directAttempt.error == nil || directAttempt.response != nil {
+                    attempt = directAttempt
+                }
             }
         }
 

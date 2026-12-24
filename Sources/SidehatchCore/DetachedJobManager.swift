@@ -225,7 +225,6 @@ public final class DetachedJobManager: @unchecked Sendable {
     private let lock = NSLock()
     private var activeContexts: [String: ActiveDetachedJobContext] = [:]
     private var interruptedJobIDsOnStartup: [String] = []
-    private let jobQueue = DispatchQueue(label: "dev.sidehatch.detached.jobs", qos: .userInitiated, attributes: .concurrent)
 
     public init(layout: AirlockLayout, isDaemon: Bool = true) {
         self.layout = layout
@@ -637,7 +636,7 @@ public final class DetachedJobManager: @unchecked Sendable {
         persistStatus(initialRecord)
         engine.beginActivity()
 
-        jobQueue.async { [weak self, weak engine] in
+        PosixThread.detach(name: "sh.bg.\(jobId)", stackSize: 512 * 1024) { [weak self, weak engine] in
             guard let self = self else { return }
             defer {
                 self.lock.lock()
@@ -765,7 +764,7 @@ public final class DetachedJobManager: @unchecked Sendable {
         persistStatus(resumedRecord)
         engine.beginActivity()
 
-        jobQueue.async { [weak self, weak engine] in
+        PosixThread.detach(name: "sh.bg.\(jobId)", stackSize: 512 * 1024) { [weak self, weak engine] in
             guard let self = self else { return }
             defer {
                 self.lock.lock()

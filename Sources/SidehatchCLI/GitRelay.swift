@@ -66,8 +66,10 @@ enum GitRelay {
             return AirlockResponse(ok: false, exitCode: 2, stderr: "Sidehatch git: \(parseRes.error ?? "disallowed flag")\n")
         }
 
-        // Opportunistically sweep legacy per-worktree `<24hex>.git` relay dirs while retaining active common-* relays for 30 days
-        _ = pruneStaleRelays(layout: layout, maxIdleSeconds: 30 * 86400, removeLegacyUnprefixedNow: true)
+        // Opportunistically sweep legacy per-worktree `<24hex>.git` relay dirs without recursive byte sizing on hot git calls
+        if Int.random(in: 0..<8) == 0 {
+            _ = pruneStaleRelays(layout: layout, maxIdleSeconds: 30 * 86400, removeLegacyUnprefixedNow: true, computeSizes: false)
+        }
 
         switch subcmd {
         case "ls-remote":
@@ -132,7 +134,8 @@ enum GitRelay {
     static func pruneStaleRelays(
         layout: AirlockLayout,
         maxIdleSeconds: TimeInterval = 7 * 86400,
-        removeLegacyUnprefixedNow: Bool = true
+        removeLegacyUnprefixedNow: Bool = true,
+        computeSizes: Bool = true
     ) -> (removedCount: Int, reclaimedBytes: Int64) {
         let fm = FileManager.default
         let roots = [
@@ -177,7 +180,7 @@ enum GitRelay {
                     Darwin.close(lfd)
                 }
 
-                let bytes = directorySizeBytes(dirURL)
+                let bytes = computeSizes ? directorySizeBytes(dirURL) : 0
                 if (try? fm.removeItem(at: dirURL)) != nil {
                     removedCount += 1
                     reclaimedBytes += bytes

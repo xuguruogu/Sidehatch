@@ -1,6 +1,16 @@
 import Darwin
 import Foundation
 
+@_silgen_name("kevent")
+private func sysKevent(
+    _ kq: Int32,
+    _ changelist: UnsafePointer<Darwin.kevent>?,
+    _ nchanges: Int32,
+    _ eventlist: UnsafeMutablePointer<Darwin.kevent>?,
+    _ nevents: Int32,
+    _ timeout: UnsafePointer<timespec>?
+) -> Int32
+
 public enum ProcessRunner {
     public static let maxAllowedTimeoutSeconds: Double = 7200.0
     private static let maxOutputCharacters = 4 * 1024 * 1024
@@ -449,26 +459,8 @@ public enum ProcessRunner {
         return env
     }
 
-    private final class AtomicFlag: @unchecked Sendable {
-        private let lock = NSLock()
-        private var flag = false
-
-        func set() {
-            lock.lock()
-            flag = true
-            lock.unlock()
-        }
-
-        var isSet: Bool {
-            lock.lock()
-            defer { lock.unlock() }
-            return flag
-        }
-    }
-
-    private final class PipeAccumulator: @unchecked Sendable {
+    private final class PipeAccumulator {
         private static let minStreamNudgeIntervalNs: UInt64 = 120_000_000 // 120ms coalescing for noisy stream output
-        private let lock = NSLock()
         private var fd: Int32
         private var liveFD: Int32
         private let nudgeFIFOPath: String?
@@ -505,13 +497,10 @@ public enum ProcessRunner {
         private func nudgeClientIfNeeded(force: Bool = false) {
             guard let fifo = nudgeFIFOPath else { return }
             let nowNs = DispatchTime.now().uptimeNanoseconds
-            lock.lock()
             if !force && lastNudgeNs > 0 && nowNs >= lastNudgeNs && (nowNs - lastNudgeNs) < Self.minStreamNudgeIntervalNs {
-                lock.unlock()
                 return
             }
             lastNudgeNs = nowNs
-            lock.unlock()
 
             let nfd = Darwin.open(fifo, O_WRONLY | O_NONBLOCK | O_CLOEXEC)
             if nfd >= 0 {
@@ -523,116 +512,104 @@ public enum ProcessRunner {
 
         func appendSyntheticFooter(_ text: String) {
             let bytes = Array(text.utf8)
-            guard !bytes.isEmpty else { return }
-            lock.lock()
-            let lfd = liveFD
-            lock.unlock()
-            if lfd >= 0 {
-                bytes.withUnsafeBytes { raw in
-                    if let base = raw.baseAddress {
-                        Self.writeAll(lfd, base, count: raw.count)
-                    }
+            guard !bytes.isEmpty, liveFD >= 0 else { return }
+            bytes.withUnsafeBytes { raw in
+                if let base = raw.baseAddress {
+                    Self.writeAll(liveFD, base, count: raw.count)
                 }
-                nudgeClientIfNeeded(force: true)
             }
+            nudgeClientIfNeeded(force: true)
         }
 
-        func drainUntilEOF() {
+        /// Drains all currently readable bytes from a non-blocking pipe FD until `EAGAIN`.
+        /// Returns `false` once EOF (`n == 0`) or fatal pipe error is reached (automatically closing `fd`).
+        func drainAvailableNonBlocking() -> Bool {
+            guard fd >= 0 else { return false }
             var buf = [UInt8](repeating: 0, count: 32768)
             let halfCap = ProcessRunner.maxOutputBytes / 2
             var wroteAnyLive = false
-            while true {
-                let currentFD: Int32 = {
-                    lock.lock()
-                    defer { lock.unlock() }
-                    return fd
-                }()
-                if currentFD < 0 { break }
-                let n = Darwin.read(currentFD, &buf, buf.count)
-                if n < 0 {
-                    if errno == EINTR { continue }
-                    break
-                }
-                if n == 0 { break }
+            var reachedEOF = false
 
-                var currentLiveFD: Int32 = -1
-                lock.lock()
-                currentLiveFD = liveFD
-                totalBytes += n
-                if head.count < halfCap {
-                    let takeHead = min(n, halfCap - head.count)
-                    head.append(buf, count: takeHead)
-                    if takeHead < n {
-                        buf.withUnsafeBufferPointer { ptr in
-                            if let base = ptr.baseAddress {
-                                tail.append(base.advanced(by: takeHead), count: n - takeHead)
+            while fd >= 0 {
+                let n = Darwin.read(fd, &buf, buf.count)
+                if n > 0 {
+                    totalBytes += n
+                    if head.count < halfCap {
+                        let takeHead = min(n, halfCap - head.count)
+                        head.append(buf, count: takeHead)
+                        if takeHead < n {
+                            buf.withUnsafeBufferPointer { ptr in
+                                if let base = ptr.baseAddress {
+                                    tail.append(base.advanced(by: takeHead), count: n - takeHead)
+                                }
                             }
                         }
-                    }
-                } else {
-                    tail.append(buf, count: n)
-                    if tail.count > halfCap {
-                        tail.removeFirst(tail.count - halfCap)
-                    }
-                }
-                lock.unlock()
-
-                if currentLiveFD >= 0 {
-                    buf.withUnsafeBytes { raw in
-                        if let base = raw.baseAddress {
-                            Self.writeAll(currentLiveFD, base, count: n)
+                    } else {
+                        tail.append(buf, count: n)
+                        if tail.count > halfCap {
+                            tail.removeFirst(tail.count - halfCap)
                         }
                     }
-                    wroteAnyLive = true
-                    nudgeClientIfNeeded(force: false)
+
+                    if liveFD >= 0 {
+                        buf.withUnsafeBytes { raw in
+                            if let base = raw.baseAddress {
+                                Self.writeAll(liveFD, base, count: n)
+                            }
+                        }
+                        wroteAnyLive = true
+                        nudgeClientIfNeeded(force: false)
+                    }
+                } else if n == 0 {
+                    reachedEOF = true
+                    break
+                } else {
+                    let err = errno
+                    if err == EINTR { continue }
+                    if err == EAGAIN || err == EWOULDBLOCK { break }
+                    reachedEOF = true
+                    break
                 }
             }
-            if wroteAnyLive {
+
+            if wroteAnyLive && reachedEOF {
                 nudgeClientIfNeeded(force: true)
             }
-            closeFD()
+            if reachedEOF {
+                closeFD()
+                return false
+            }
+            return fd >= 0
         }
 
         func closeFD() {
-            lock.lock()
-            let old = fd
-            fd = -1
-            lock.unlock()
-            if old >= 0 {
-                Darwin.close(old)
+            if fd >= 0 {
+                Darwin.close(fd)
+                fd = -1
             }
         }
 
         func closeLiveFD() {
-            lock.lock()
-            let oldLive = liveFD
-            liveFD = -1
-            lock.unlock()
-            if oldLive >= 0 {
-                Darwin.close(oldLive)
+            if liveFD >= 0 {
+                Darwin.close(liveFD)
+                liveFD = -1
             }
         }
 
         func renderedString() -> String {
-            lock.lock()
-            let h = head
-            let t = tail
-            let total = totalBytes
-            lock.unlock()
-
-            if t.isEmpty {
-                return ProcessRunner.truncate(String(decoding: h, as: UTF8.self))
+            if tail.isEmpty {
+                return ProcessRunner.truncate(String(decoding: head, as: UTF8.self))
             }
-            let combined = String(decoding: h, as: UTF8.self)
-                + (total > h.count + t.count ? "\n... [Sidehatch truncated \(total - h.count - t.count) bytes] ...\n" : "")
-                + String(decoding: t, as: UTF8.self)
+            let combined = String(decoding: head, as: UTF8.self)
+                + (totalBytes > head.count + tail.count ? "\n... [Sidehatch truncated \(totalBytes - head.count - tail.count) bytes] ...\n" : "")
+                + String(decoding: tail, as: UTF8.self)
             return ProcessRunner.truncate(combined)
         }
     }
 
-    /// Spawns `executable` inside a dedicated POSIX process group (`PGID == childPID`).
-    /// Uses zero-polling kernel `kqueue` (`EVFILT_PROC` `.exit`) on both `childPID` and `watchClientPID`
-    /// so long-running 2h (`7200s`) tasks block in the kernel with zero timer wakeups until completion or disconnect.
+    /// Spawns `executable` inside a dedicated POSIX process group (`PGID == childPID`) and multiplexes
+    /// `stdout`, `stderr`, `childPID` exit (`EVFILT_PROC`), `watchClientPID` disconnect (`EVFILT_PROC`),
+    /// and deadline expiry inside a **single-thread kernel `kqueue` event loop** (`0` auxiliary GCD threads).
     public static func runSubprocess(
         executable: String,
         args: [String],
@@ -724,125 +701,204 @@ public enum ProcessRunner {
 
         onSpawned?(childPID)
 
+        let outFl = Darwin.fcntl(outPipe[0], F_GETFL, 0)
+        if outFl >= 0 { _ = Darwin.fcntl(outPipe[0], F_SETFL, outFl | O_NONBLOCK) }
+        let errFl = Darwin.fcntl(errPipe[0], F_GETFL, 0)
+        if errFl >= 0 { _ = Darwin.fcntl(errPipe[0], F_SETFL, errFl | O_NONBLOCK) }
+
         let appendLive = liveStream?.append ?? false
         let outAcc = PipeAccumulator(fd: outPipe[0], livePath: liveStream?.stdoutPath, nudgeFIFOPath: liveStream?.nudgeFIFOPath, append: appendLive)
         let errAcc = PipeAccumulator(fd: errPipe[0], livePath: liveStream?.stderrPath, nudgeFIFOPath: liveStream?.nudgeFIFOPath, append: appendLive)
         defer {
+            outAcc.closeFD()
+            errAcc.closeFD()
             outAcc.closeLiveFD()
             errAcc.closeLiveFD()
         }
-        let ioGroup = DispatchGroup()
 
-        ioGroup.enter()
-        DispatchQueue.global(qos: .userInitiated).async {
-            outAcc.drainUntilEOF()
-            ioGroup.leave()
+        let kq = Darwin.kqueue()
+        defer {
+            if kq >= 0 { Darwin.close(kq) }
         }
-        ioGroup.enter()
-        DispatchQueue.global(qos: .userInitiated).async {
-            errAcc.drainUntilEOF()
-            ioGroup.leave()
-        }
-
-        let doneSem = DispatchSemaphore(value: 0)
-        let childExitedFlag = AtomicFlag()
-        let clientExitedFlag = AtomicFlag()
-        let procQueue = DispatchQueue(label: "dev.sidehatch.proc.\(childPID)")
-
-        let procSource = DispatchSource.makeProcessSource(identifier: childPID, eventMask: .exit, queue: procQueue)
-        procSource.setEventHandler {
-            childExitedFlag.set()
-            doneSem.signal()
-        }
-        procSource.resume()
 
         let selfPID = Darwin.getpid()
-        var clientSource: DispatchSourceProcess?
-        if let cpid = watchClientPID, cpid > 1, cpid != selfPID {
-            if Darwin.kill(cpid, 0) != 0 && errno == ESRCH {
-                clientExitedFlag.set()
-                doneSem.signal()
-            } else {
-                let cs = DispatchSource.makeProcessSource(identifier: cpid, eventMask: .exit, queue: procQueue)
-                cs.setEventHandler {
-                    clientExitedFlag.set()
-                    doneSem.signal()
-                }
-                cs.resume()
-                clientSource = cs
-                // Double-check after kqueue registration to close the pre-resume exit race window
+        var clientExited = false
+
+        if kq >= 0 {
+            let pipeChanges = [
+                Darwin.kevent(ident: UInt(outPipe[0]), filter: Int16(EVFILT_READ), flags: UInt16(EV_ADD | EV_ENABLE), fflags: 0, data: 0, udata: nil),
+                Darwin.kevent(ident: UInt(errPipe[0]), filter: Int16(EVFILT_READ), flags: UInt16(EV_ADD | EV_ENABLE), fflags: 0, data: 0, udata: nil)
+            ]
+            _ = pipeChanges.withUnsafeBufferPointer { buf in
+                sysKevent(kq, buf.baseAddress, Int32(buf.count), nil, 0, nil)
+            }
+
+            var childChange = Darwin.kevent(
+                ident: UInt(childPID),
+                filter: Int16(EVFILT_PROC),
+                flags: UInt16(EV_ADD | EV_ENABLE | EV_ONESHOT),
+                fflags: UInt32(NOTE_EXIT),
+                data: 0,
+                udata: nil
+            )
+            _ = withUnsafePointer(to: &childChange) { ptr in
+                sysKevent(kq, ptr, 1, nil, 0, nil)
+            }
+
+            if let cpid = watchClientPID, cpid > 1, cpid != selfPID {
                 if Darwin.kill(cpid, 0) != 0 && errno == ESRCH {
-                    clientExitedFlag.set()
-                    doneSem.signal()
+                    clientExited = true
+                } else {
+                    var clientChange = Darwin.kevent(
+                        ident: UInt(cpid),
+                        filter: Int16(EVFILT_PROC),
+                        flags: UInt16(EV_ADD | EV_ENABLE | EV_ONESHOT),
+                        fflags: UInt32(NOTE_EXIT),
+                        data: 0,
+                        udata: nil
+                    )
+                    let regRc = withUnsafePointer(to: &clientChange) { ptr in
+                        sysKevent(kq, ptr, 1, nil, 0, nil)
+                    }
+                    if (regRc < 0 && errno == ESRCH) || (Darwin.kill(cpid, 0) != 0 && errno == ESRCH) {
+                        clientExited = true
+                    }
                 }
             }
-        }
-
-        var status: Int32 = 0
-        var reaped = false
-        if Darwin.waitpid(childPID, &status, WNOHANG) == childPID {
-            reaped = true
-            childExitedFlag.set()
-            doneSem.signal()
+        } else if let cpid = watchClientPID, cpid > 1, cpid != selfPID {
+            if Darwin.kill(cpid, 0) != 0 && errno == ESRCH {
+                clientExited = true
+            }
         }
 
         let clampedTimeout = max(1.0, min(maxAllowedTimeoutSeconds, timeout))
+        let execDeadline = Date().addingTimeInterval(clampedTimeout)
+
+        var outOpen = true
+        var errOpen = true
+        var status: Int32 = 0
+        var reaped = false
         var timedOut = false
         var clientDisconnected = false
+        var termSent = false
+        var killDeadline: Date? = nil
+        var pgrpCleanedAfterAbort = false
+        var pipeDrainDeadline: Date? = nil
 
-        if !reaped {
-            if doneSem.wait(timeout: .now() + clampedTimeout) == .timedOut {
-                if Darwin.waitpid(childPID, &status, WNOHANG) == childPID {
-                    reaped = true
-                } else {
+        var events = [Darwin.kevent](
+            repeating: Darwin.kevent(ident: 0, filter: 0, flags: 0, fflags: 0, data: 0, udata: nil),
+            count: 8
+        )
+
+        while true {
+            if outOpen { outOpen = outAcc.drainAvailableNonBlocking() }
+            if errOpen { errOpen = errAcc.drainAvailableNonBlocking() }
+
+            if !reaped && Darwin.waitpid(childPID, &status, WNOHANG) == childPID {
+                reaped = true
+                if outOpen { outOpen = outAcc.drainAvailableNonBlocking() }
+                if errOpen { errOpen = errAcc.drainAvailableNonBlocking() }
+            }
+
+            if !clientExited, kq < 0, let cpid = watchClientPID, cpid > 1, cpid != selfPID {
+                if Darwin.kill(cpid, 0) != 0 && errno == ESRCH {
+                    clientExited = true
+                }
+            }
+
+            let now = Date()
+
+            if !reaped && !termSent {
+                if clientExited {
+                    clientDisconnected = true
+                } else if now >= execDeadline {
                     timedOut = true
                 }
-            } else {
-                if Darwin.waitpid(childPID, &status, WNOHANG) == childPID {
-                    reaped = true
-                } else if clientExitedFlag.isSet && !childExitedFlag.isSet {
-                    clientDisconnected = true
+                if timedOut || clientDisconnected {
+                    termSent = true
+                    killDeadline = now.addingTimeInterval(2.5)
+                    if Darwin.kill(-childPID, SIGTERM) != 0 {
+                        _ = Darwin.kill(childPID, SIGTERM)
+                    }
                 }
             }
-        }
 
-        clientSource?.cancel()
-        clientSource = nil
-
-        if !reaped && (timedOut || clientDisconnected) {
-            let graceDeadline = Date().addingTimeInterval(2.5)
-            if Darwin.kill(-childPID, SIGTERM) != 0 {
-                _ = Darwin.kill(childPID, SIGTERM)
-            }
-            let remainingForLeader = max(0.05, graceDeadline.timeIntervalSinceNow)
-            if !childExitedFlag.isSet && doneSem.wait(timeout: .now() + remainingForLeader) == .timedOut {
-                _ = Darwin.kill(-childPID, SIGKILL)
-                _ = Darwin.kill(childPID, SIGKILL)
-            } else {
-                if Darwin.waitpid(childPID, &status, WNOHANG) == childPID {
+            if !reaped && termSent {
+                if let kd = killDeadline, now >= kd {
+                    _ = Darwin.kill(-childPID, SIGKILL)
+                    _ = Darwin.kill(childPID, SIGKILL)
+                    while Darwin.waitpid(childPID, &status, 0) < 0 && errno == EINTR {}
                     reaped = true
+                    pgrpCleanedAfterAbort = true
+                    if outOpen { outOpen = outAcc.drainAvailableNonBlocking() }
+                    if errOpen { errOpen = errAcc.drainAvailableNonBlocking() }
                 }
-                while Date() < graceDeadline {
-                    if Darwin.kill(-childPID, 0) != 0 && errno == ESRCH {
+            }
+
+            if reaped {
+                if (timedOut || clientDisconnected) && !pgrpCleanedAfterAbort {
+                    let pgrpEmpty = (Darwin.kill(-childPID, 0) != 0 && errno == ESRCH)
+                    if pgrpEmpty || (killDeadline != nil && now >= killDeadline!) {
+                        _ = Darwin.kill(-childPID, SIGKILL)
+                        pgrpCleanedAfterAbort = true
+                    }
+                }
+
+                let abortCleanupDone = !(timedOut || clientDisconnected) || pgrpCleanedAfterAbort
+                if abortCleanupDone {
+                    if !outOpen && !errOpen {
                         break
                     }
-                    Darwin.usleep(25_000)
+                    if pipeDrainDeadline == nil {
+                        let drainGrace = (timedOut || clientDisconnected) ? 0.3 : 1.2
+                        pipeDrainDeadline = now.addingTimeInterval(drainGrace)
+                    }
+                    if let pd = pipeDrainDeadline, now >= pd {
+                        outAcc.closeFD()
+                        errAcc.closeFD()
+                        outOpen = false
+                        errOpen = false
+                        break
+                    }
                 }
             }
-        }
 
-        procSource.cancel()
-        if !reaped {
-            while Darwin.waitpid(childPID, &status, 0) < 0 && errno == EINTR {}
-        }
-        if timedOut || clientDisconnected {
-            _ = Darwin.kill(-childPID, SIGKILL)
-        }
+            var waitSec: Double = 1.0
+            if !reaped && !termSent {
+                waitSec = max(0.0, execDeadline.timeIntervalSinceNow)
+            } else if !reaped && termSent {
+                waitSec = max(0.0, (killDeadline ?? now).timeIntervalSinceNow)
+            } else if reaped {
+                if (timedOut || clientDisconnected) && !pgrpCleanedAfterAbort {
+                    let remKill = max(0.0, (killDeadline ?? now).timeIntervalSinceNow)
+                    waitSec = min(0.025, remKill)
+                } else if let pd = pipeDrainDeadline {
+                    waitSec = max(0.0, pd.timeIntervalSinceNow)
+                } else {
+                    waitSec = 0.02
+                }
+            }
 
-        if ioGroup.wait(timeout: .now() + .milliseconds(1200)) == .timedOut {
-            outAcc.closeFD()
-            errAcc.closeFD()
-            _ = ioGroup.wait(timeout: .now() + .milliseconds(300))
+            if kq >= 0 {
+                let wholeSec = Int(waitSec)
+                let nsec = Int((waitSec - Double(wholeSec)) * 1_000_000_000.0)
+                var ts = timespec(tv_sec: wholeSec, tv_nsec: max(0, min(999_999_999, nsec)))
+                let nev = events.withUnsafeMutableBufferPointer { buf in
+                    sysKevent(kq, nil, 0, buf.baseAddress, Int32(buf.count), &ts)
+                }
+                if nev > 0 {
+                    for idx in 0..<Int(nev) {
+                        let ev = events[idx]
+                        if ev.filter == Int16(EVFILT_PROC),
+                           let cpid = watchClientPID,
+                           ev.ident == UInt(cpid) {
+                            clientExited = true
+                        }
+                    }
+                }
+            } else {
+                Darwin.usleep(UInt32(min(50_000.0, max(1_000.0, waitSec * 1_000_000.0))))
+            }
         }
 
         let outStr = outAcc.renderedString()

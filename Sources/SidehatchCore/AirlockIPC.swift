@@ -136,11 +136,32 @@ public struct AirlockLayout: Sendable {
     }
 }
 
+private struct ClaimedAirlockTask: Sendable {
+    let reqID: String
+    let inflightURL: URL
+    let request: AirlockRequest
+    let enqueuedAt: Date
+    let bucketKey: String
+}
+
+/// Three-lane POSIX-thread request dispatcher completely decoupled from macOS `libdispatch` 64-thread workqueues:
+/// 1. **Control Lane** (dedicated fast POSIX workers): `.ping`, `.status`, `.awake`, `.reload`, and non-blocking `.bg`
+///    (`start`, `resume`, `status`, `list`, `cancel`) — never blocked by slow subprocesses.
+/// 2. **Waiter Lane** (dedicated POSIX threads): long-waiting `.bg wait` and interactive `.propose` prompts.
+/// 3. **Fair Bounded Data-Plane Pool** (`maxDataConcurrency` POSIX workers, `maxPerBucketConcurrency` per-profile cap,
+///    round-robin fair queuing across profiles, and pre-execution dead-client `ESRCH` fast-drop).
 public final class AirlockServer: @unchecked Sendable {
+    public static let defaultMaxDataConcurrency = 32
+    public static let defaultMaxPerBucketConcurrency = 20
+    public static let defaultMaxControlWorkers = 4
+
     public let layout: AirlockLayout
+    public let maxDataConcurrency: Int
+    public let maxPerBucketConcurrency: Int
+    public let maxControlWorkers: Int
+
     private let handlerWithID: @Sendable (AirlockRequest, String) -> AirlockResponse
     private let controlQueue = DispatchQueue(label: "dev.sidehatch.airlock.control")
-    private let workerQueue = DispatchQueue(label: "dev.sidehatch.airlock.workers", qos: .userInitiated, attributes: .concurrent)
     private var fifoFD: Int32 = -1
     private var reqDirFD: Int32 = -1
     private var readSource: DispatchSourceRead?
@@ -148,12 +169,49 @@ public final class AirlockServer: @unchecked Sendable {
     private var sweepTimer: DispatchSourceTimer?
     private var running = false
 
-    public convenience init(layout: AirlockLayout = AirlockLayout(), handler: @escaping @Sendable (AirlockRequest) -> AirlockResponse) {
-        self.init(layout: layout, handlerWithRequestID: { req, _ in handler(req) })
+    // Lane 0: Fast Control Plane state
+    private let ctrlCond = NSCondition()
+    private var ctrlPending: [ClaimedAirlockTask] = []
+    private var ctrlActiveWorkers = 0
+    private var ctrlSpawnedWorkers = 0
+
+    // Lane 2: Fair Bounded Data-Plane state
+    private let dataCond = NSCondition()
+    private var dataBuckets: [String: [ClaimedAirlockTask]] = [:]
+    private var dataBucketOrder: [String] = []
+    private var dataRRCursor: Int = 0
+    private var dataQueuedCount: Int = 0
+    private var dataActiveTotal: Int = 0
+    private var dataActiveByBucket: [String: Int] = [:]
+    private var dataSpawnedWorkers: Int = 0
+    private var schedulerStopped = false
+
+    public convenience init(
+        layout: AirlockLayout = AirlockLayout(),
+        maxDataConcurrency: Int = AirlockServer.defaultMaxDataConcurrency,
+        maxPerBucketConcurrency: Int = AirlockServer.defaultMaxPerBucketConcurrency,
+        handler: @escaping @Sendable (AirlockRequest) -> AirlockResponse
+    ) {
+        self.init(
+            layout: layout,
+            maxDataConcurrency: maxDataConcurrency,
+            maxPerBucketConcurrency: maxPerBucketConcurrency,
+            handlerWithRequestID: { req, _ in handler(req) }
+        )
     }
 
-    public init(layout: AirlockLayout = AirlockLayout(), handlerWithRequestID: @escaping @Sendable (AirlockRequest, String) -> AirlockResponse) {
+    public init(
+        layout: AirlockLayout = AirlockLayout(),
+        maxDataConcurrency: Int = AirlockServer.defaultMaxDataConcurrency,
+        maxPerBucketConcurrency: Int = AirlockServer.defaultMaxPerBucketConcurrency,
+        maxControlWorkers: Int = AirlockServer.defaultMaxControlWorkers,
+        handlerWithRequestID: @escaping @Sendable (AirlockRequest, String) -> AirlockResponse
+    ) {
         self.layout = layout
+        let clampedTotal = max(1, maxDataConcurrency)
+        self.maxDataConcurrency = clampedTotal
+        self.maxPerBucketConcurrency = max(1, min(clampedTotal, maxPerBucketConcurrency))
+        self.maxControlWorkers = max(1, maxControlWorkers)
         self.handlerWithID = handlerWithRequestID
     }
 
@@ -161,12 +219,28 @@ public final class AirlockServer: @unchecked Sendable {
         stop()
     }
 
+    public func queueMetricsSnapshot() -> (activeData: Int, queuedData: Int, maxConcurrency: Int) {
+        dataCond.lock()
+        let active = dataActiveTotal
+        let queued = dataQueuedCount
+        dataCond.unlock()
+        return (active, queued, maxDataConcurrency)
+    }
+
     public func start() throws {
         try layout.ensureDirectories()
         cleanupOrphanedInflight()
         reapStaleIPCArtifacts()
 
-        let fd = Darwin.open(layout.notifyFIFO.path, O_RDWR | O_NONBLOCK)
+        ctrlCond.lock()
+        ctrlPending.removeAll()
+        ctrlCond.unlock()
+
+        dataCond.lock()
+        schedulerStopped = false
+        dataCond.unlock()
+
+        let fd = Darwin.open(layout.notifyFIFO.path, O_RDWR | O_NONBLOCK | O_CLOEXEC)
         guard fd >= 0 else {
             throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
         }
@@ -184,7 +258,7 @@ public final class AirlockServer: @unchecked Sendable {
         self.readSource = source
 
         // Kernel EVFILT_VNODE directory watcher catches atomic request renames immediately even if a FIFO nudge races
-        let dfd = Darwin.open(layout.requestsDir.path, O_EVTONLY)
+        let dfd = Darwin.open(layout.requestsDir.path, O_EVTONLY | O_CLOEXEC)
         if dfd >= 0 {
             self.reqDirFD = dfd
             let dsrc = DispatchSource.makeFileSystemObjectSource(fileDescriptor: dfd, eventMask: [.write, .extend], queue: controlQueue)
@@ -195,7 +269,7 @@ public final class AirlockServer: @unchecked Sendable {
             self.dirSource = dsrc
         }
 
-        // Low-frequency coalesced housekeeping sweep (30s + 5s leeway instead of 1.5s polling) for App Nap efficiency
+        // Low-frequency coalesced housekeeping sweep (30s + 5s leeway) for App Nap efficiency
         let timer = DispatchSource.makeTimerSource(queue: controlQueue)
         timer.schedule(deadline: .now() + .seconds(30), repeating: .seconds(30), leeway: .seconds(5))
         timer.setEventHandler { [weak self] in
@@ -230,6 +304,28 @@ public final class AirlockServer: @unchecked Sendable {
                 fifoFD = -1
             }
         }
+
+        ctrlCond.lock()
+        ctrlCond.broadcast()
+        ctrlCond.unlock()
+
+        dataCond.lock()
+        schedulerStopped = true
+        dataCond.broadcast()
+        dataCond.unlock()
+    }
+
+    private static func extractClientPID(from reqID: String) -> pid_t? {
+        let parts = reqID.split(separator: "_")
+        guard parts.count >= 3, let raw = Int32(parts[1]), raw > 1 else { return nil }
+        return raw
+    }
+
+    private static func isClientProcessDead(reqID: String) -> Bool {
+        guard let pid = extractClientPID(from: reqID) else { return false }
+        if pid == Darwin.getpid() { return false }
+        if Darwin.kill(pid, 0) == 0 { return false }
+        return errno == ESRCH
     }
 
     private func cleanupOrphanedInflight() {
@@ -256,17 +352,6 @@ public final class AirlockServer: @unchecked Sendable {
     ) {
         let fm = FileManager.default
 
-        func extractClientPID(from reqID: String) -> pid_t? {
-            let parts = reqID.split(separator: "_")
-            guard parts.count >= 3, let raw = Int32(parts[1]), raw > 1 else { return nil }
-            return raw
-        }
-
-        func isProcessDead(_ pid: pid_t) -> Bool {
-            if Darwin.kill(pid, 0) == 0 { return false }
-            return errno == ESRCH
-        }
-
         if let respEntries = try? fm.contentsOfDirectory(at: layout.responsesDir, includingPropertiesForKeys: [.contentModificationDateKey]) {
             for url in respEntries {
                 let name = url.lastPathComponent
@@ -276,7 +361,7 @@ public final class AirlockServer: @unchecked Sendable {
                 let baseID = name.hasPrefix(".")
                     ? String(name.dropFirst()).replacingOccurrences(of: ".json.tmp", with: "")
                     : url.deletingPathExtension().lastPathComponent
-                let clientDead = extractClientPID(from: baseID).map(isProcessDead) ?? false
+                let clientDead = Self.isClientProcessDead(reqID: baseID)
 
                 if age >= maxResponseAgeSeconds || (clientDead && age >= deadClientGraceSeconds) {
                     try? fm.removeItem(at: url)
@@ -293,7 +378,7 @@ public final class AirlockServer: @unchecked Sendable {
                 let attrs = try? fm.attributesOfItem(atPath: url.path)
                 let mtime = (attrs?[.modificationDate] as? Date) ?? Date.distantPast
                 let age = now.timeIntervalSince(mtime)
-                let clientDead = extractClientPID(from: reqID).map(isProcessDead) ?? false
+                let clientDead = Self.isClientProcessDead(reqID: reqID)
                 if age >= maxResponseAgeSeconds || (clientDead && age >= deadClientGraceSeconds) {
                     try? fm.removeItem(at: url)
                 }
@@ -316,11 +401,50 @@ public final class AirlockServer: @unchecked Sendable {
                 } else {
                     age = maxFIFOAgeSeconds
                 }
-                let clientDead = extractClientPID(from: reqID).map(isProcessDead) ?? false
+                let clientDead = Self.isClientProcessDead(reqID: reqID)
                 if age >= maxFIFOAgeSeconds || (clientDead && age >= deadClientGraceSeconds) {
                     unlink(url.path)
                 }
             }
+        }
+    }
+
+    private enum RequestLane {
+        case control
+        case waiter
+        case data(bucketKey: String)
+    }
+
+    private static func classifyLane(for request: AirlockRequest) -> RequestLane {
+        switch request.kind {
+        case .ping, .status, .awake, .reload:
+            return .control
+        case .bg:
+            if request.bg?.action == .wait {
+                return .waiter
+            }
+            return .control
+        case .propose:
+            return .waiter
+        case .git:
+            return .data(bucketKey: "git")
+        case .http:
+            let pid = request.http?.profileId ?? "default"
+            return .data(bucketKey: "http:\(pid)")
+        case .exec:
+            if let pid = request.exec?.profileId, !pid.isEmpty {
+                return .data(bucketKey: "exec:\(pid)")
+            }
+            if let execReq = request.exec {
+                let cwd = request.cwd ?? PathUtils.realUserHome()
+                if (execReq.executable == "python3" || execReq.executable == "python"),
+                   let script = ProcessRunner.extractPythonScriptPath(args: execReq.args, cwd: cwd) {
+                    let parent = URL(fileURLWithPath: script).deletingLastPathComponent().path
+                    return .data(bucketKey: "dir:\(parent)")
+                }
+                return .data(bucketKey: "bin:\(execReq.executable)")
+            }
+            return .data(bucketKey: "exec:default")
         }
     }
 
@@ -335,34 +459,281 @@ public final class AirlockServer: @unchecked Sendable {
 
         for reqFile in sorted {
             let dest = layout.inflightDir.appendingPathComponent(reqFile.lastPathComponent)
-            if Darwin.rename(reqFile.path, dest.path) == 0 {
-                workerQueue.async { [weak self] in
-                    self?.processClaimedFile(dest)
+            guard Darwin.rename(reqFile.path, dest.path) == 0 else {
+                continue
+            }
+            let reqID = dest.deletingPathExtension().lastPathComponent
+
+            let request: AirlockRequest
+            do {
+                let data = try Data(contentsOf: dest)
+                request = try JSONDecoder().decode(AirlockRequest.self, from: data)
+            } catch {
+                try? FileManager.default.removeItem(at: dest)
+                writeResponse(
+                    reqID: reqID,
+                    response: AirlockResponse(ok: false, exitCode: 2, stderr: "Sidehatch invalid request payload: \(error)\n")
+                )
+                continue
+            }
+
+            switch Self.classifyLane(for: request) {
+            case .control:
+                let task = ClaimedAirlockTask(reqID: reqID, inflightURL: dest, request: request, enqueuedAt: Date(), bucketKey: "control")
+                enqueueControlTask(task)
+
+            case .waiter:
+                let task = ClaimedAirlockTask(reqID: reqID, inflightURL: dest, request: request, enqueuedAt: Date(), bucketKey: "waiter")
+                PosixThread.detach(name: "sh.waiter", stackSize: 512 * 1024) { [weak self] in
+                    self?.executeTaskAndRespond(task)
                 }
+
+            case .data(let bucketKey):
+                if Self.isClientProcessDead(reqID: reqID) {
+                    try? FileManager.default.removeItem(at: dest)
+                    writeResponse(
+                        reqID: reqID,
+                        response: AirlockResponse(ok: false, exitCode: 130, stderr: "Sidehatch: client disconnected before execution.\n")
+                    )
+                    continue
+                }
+                let task = ClaimedAirlockTask(reqID: reqID, inflightURL: dest, request: request, enqueuedAt: Date(), bucketKey: bucketKey)
+                enqueueDataTask(task)
             }
         }
     }
 
-    private func processClaimedFile(_ inflightURL: URL) {
-        let reqID = inflightURL.deletingPathExtension().lastPathComponent
+    // MARK: - Lane 0: Fast Control Plane
+
+    private func enqueueControlTask(_ task: ClaimedAirlockTask) {
+        var shouldSpawn = false
+        var workerIdx = 0
+
+        ctrlCond.lock()
+        ctrlPending.append(task)
+        let idleWorkers = ctrlSpawnedWorkers - ctrlActiveWorkers
+        if idleWorkers <= 0 && ctrlSpawnedWorkers < maxControlWorkers {
+            ctrlSpawnedWorkers += 1
+            workerIdx = ctrlSpawnedWorkers
+            shouldSpawn = true
+        } else {
+            ctrlCond.signal()
+        }
+        ctrlCond.unlock()
+
+        if shouldSpawn {
+            PosixThread.detach(name: "sh.ctrl.\(workerIdx)", stackSize: 512 * 1024) { [weak self] in
+                self?.controlWorkerLoop()
+            }
+        }
+    }
+
+    private func controlWorkerLoop() {
+        while true {
+            ctrlCond.lock()
+            while ctrlPending.isEmpty && running {
+                if !ctrlCond.wait(until: Date().addingTimeInterval(30.0)) && ctrlPending.isEmpty {
+                    ctrlSpawnedWorkers -= 1
+                    ctrlCond.unlock()
+                    return
+                }
+            }
+            if ctrlPending.isEmpty && !running {
+                ctrlSpawnedWorkers -= 1
+                ctrlCond.unlock()
+                return
+            }
+            let task = ctrlPending.removeFirst()
+            ctrlActiveWorkers += 1
+            ctrlCond.unlock()
+
+            executeTaskAndRespond(task)
+
+            ctrlCond.lock()
+            ctrlActiveWorkers -= 1
+            ctrlCond.unlock()
+        }
+    }
+
+    // MARK: - Lane 2: Fair Bounded Data-Plane Pool
+
+    private func enqueueDataTask(_ task: ClaimedAirlockTask) {
+        var shouldSpawn = false
+        var workerIdx = 0
+
+        dataCond.lock()
+        if dataBuckets[task.bucketKey] == nil || dataBuckets[task.bucketKey]?.isEmpty == true {
+            dataBuckets[task.bucketKey] = [task]
+            if !dataBucketOrder.contains(task.bucketKey) {
+                dataBucketOrder.append(task.bucketKey)
+            }
+        } else {
+            dataBuckets[task.bucketKey]?.append(task)
+        }
+        dataQueuedCount += 1
+
+        let effectiveRunnableSlots = maxDataConcurrency - dataActiveTotal
+        let idleWorkers = dataSpawnedWorkers - dataActiveTotal
+        if effectiveRunnableSlots > 0 && idleWorkers <= 0 && dataSpawnedWorkers < maxDataConcurrency {
+            dataSpawnedWorkers += 1
+            workerIdx = dataSpawnedWorkers
+            shouldSpawn = true
+        } else {
+            dataCond.signal()
+        }
+        dataCond.unlock()
+
+        if shouldSpawn {
+            PosixThread.detach(name: "sh.data.\(workerIdx)", stackSize: 512 * 1024) { [weak self] in
+                self?.dataWorkerLoop()
+            }
+        }
+    }
+
+    private func hasRunnableDataTaskLocked() -> Bool {
+        guard dataActiveTotal < maxDataConcurrency, !dataBucketOrder.isEmpty else {
+            return false
+        }
+        for key in dataBucketOrder {
+            if let q = dataBuckets[key], !q.isEmpty,
+               dataActiveByBucket[key, default: 0] < maxPerBucketConcurrency {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Selects the next runnable data-plane task in round-robin order across distinct `bucketKey`s
+    /// while enforcing `maxPerBucketConcurrency` so a single flooded profile cannot starve other profiles.
+    private func popNextRunnableDataTaskLocked() -> ClaimedAirlockTask? {
+        guard dataActiveTotal < maxDataConcurrency, !dataBucketOrder.isEmpty else {
+            return nil
+        }
+        let count = dataBucketOrder.count
+        let startIdx = dataRRCursor % count
+        for offset in 0..<count {
+            let idx = (startIdx + offset) % count
+            let key = dataBucketOrder[idx]
+            guard var queue = dataBuckets[key], !queue.isEmpty else {
+                continue
+            }
+            guard dataActiveByBucket[key, default: 0] < maxPerBucketConcurrency else {
+                continue
+            }
+
+            let picked = queue.removeFirst()
+            dataQueuedCount = max(0, dataQueuedCount - 1)
+            if queue.isEmpty {
+                dataBuckets.removeValue(forKey: key)
+                dataBucketOrder.remove(at: idx)
+                if dataBucketOrder.isEmpty {
+                    dataRRCursor = 0
+                } else {
+                    dataRRCursor = idx % dataBucketOrder.count
+                }
+            } else {
+                dataBuckets[key] = queue
+                dataRRCursor = (idx + 1) % dataBucketOrder.count
+            }
+
+            dataActiveTotal += 1
+            dataActiveByBucket[key, default: 0] += 1
+            return picked
+        }
+        return nil
+    }
+
+    private func releaseDataSlot(for bucketKey: String) {
+        var shouldSpawn = false
+        var workerIdx = 0
+
+        dataCond.lock()
+        if dataActiveTotal > 0 {
+            dataActiveTotal -= 1
+        }
+        if let cur = dataActiveByBucket[bucketKey] {
+            if cur <= 1 {
+                dataActiveByBucket.removeValue(forKey: bucketKey)
+            } else {
+                dataActiveByBucket[bucketKey] = cur - 1
+            }
+        }
+        if hasRunnableDataTaskLocked() {
+            let idleWorkers = dataSpawnedWorkers - dataActiveTotal
+            if idleWorkers <= 0 && dataSpawnedWorkers < maxDataConcurrency {
+                dataSpawnedWorkers += 1
+                workerIdx = dataSpawnedWorkers
+                shouldSpawn = true
+            } else {
+                dataCond.signal()
+            }
+        }
+        dataCond.unlock()
+
+        if shouldSpawn {
+            PosixThread.detach(name: "sh.data.\(workerIdx)", stackSize: 512 * 1024) { [weak self] in
+                self?.dataWorkerLoop()
+            }
+        }
+    }
+
+    private func dataWorkerLoop() {
+        while true {
+            var nextTask: ClaimedAirlockTask?
+
+            dataCond.lock()
+            while !schedulerStopped {
+                if let picked = popNextRunnableDataTaskLocked() {
+                    nextTask = picked
+                    break
+                }
+                if !dataCond.wait(until: Date().addingTimeInterval(30.0)) {
+                    if let picked = popNextRunnableDataTaskLocked() {
+                        nextTask = picked
+                        break
+                    }
+                    // Retire idle worker thread after 30s of inactivity
+                    dataSpawnedWorkers -= 1
+                    dataCond.unlock()
+                    return
+                }
+            }
+            if nextTask == nil && schedulerStopped {
+                dataSpawnedWorkers -= 1
+                dataCond.unlock()
+                return
+            }
+            dataCond.unlock()
+
+            guard let task = nextTask else { continue }
+
+            // Fast-drop queued requests whose caller already timed out or disconnected while waiting for a slot
+            let waitedSeconds = Date().timeIntervalSince(task.enqueuedAt)
+            let clientExpired = waitedSeconds >= (max(5.0, task.request.timeoutSeconds) + 15.0)
+            if Self.isClientProcessDead(reqID: task.reqID) || clientExpired {
+                try? FileManager.default.removeItem(at: task.inflightURL)
+                let reason = clientExpired
+                    ? "Sidehatch: request expired after waiting \(Int(waitedSeconds))s in queue.\n"
+                    : "Sidehatch: client disconnected while request was queued.\n"
+                writeResponse(
+                    reqID: task.reqID,
+                    response: AirlockResponse(ok: false, exitCode: clientExpired ? 124 : 130, stderr: reason)
+                )
+                releaseDataSlot(for: task.bucketKey)
+                continue
+            }
+
+            executeTaskAndRespond(task)
+            releaseDataSlot(for: task.bucketKey)
+        }
+    }
+
+    private func executeTaskAndRespond(_ task: ClaimedAirlockTask) {
         defer {
-            try? FileManager.default.removeItem(at: inflightURL)
+            try? FileManager.default.removeItem(at: task.inflightURL)
         }
-
-        let request: AirlockRequest
-        do {
-            let data = try Data(contentsOf: inflightURL)
-            request = try JSONDecoder().decode(AirlockRequest.self, from: data)
-        } catch {
-            writeResponse(
-                reqID: reqID,
-                response: AirlockResponse(ok: false, exitCode: 2, stderr: "Sidehatch invalid request payload: \(error)\n")
-            )
-            return
-        }
-
-        let response = handlerWithID(request, reqID)
-        writeResponse(reqID: reqID, response: response)
+        let response = handlerWithID(task.request, task.reqID)
+        writeResponse(reqID: task.reqID, response: response)
     }
 
     private func writeResponse(reqID: String, response: AirlockResponse) {
@@ -373,7 +744,7 @@ public final class AirlockServer: @unchecked Sendable {
             _ = Darwin.rename(tmp.path, dst.path)
         }
         let respFIFO = layout.runDir.appendingPathComponent("resp_\(reqID).fifo")
-        let fd = Darwin.open(respFIFO.path, O_WRONLY | O_NONBLOCK)
+        let fd = Darwin.open(respFIFO.path, O_WRONLY | O_NONBLOCK | O_CLOEXEC)
         if fd >= 0 {
             var byte: UInt8 = 0x31
             _ = Darwin.write(fd, &byte, 1)
@@ -442,7 +813,7 @@ public enum AirlockClient {
         var fifoFD: Int32 = -1
         if mkfifo(respFIFO.path, 0o600) == 0 {
             chmod(respFIFO.path, 0o600)
-            fifoFD = Darwin.open(respFIFO.path, O_RDWR | O_NONBLOCK)
+            fifoFD = Darwin.open(respFIFO.path, O_RDWR | O_NONBLOCK | O_CLOEXEC)
         }
         defer {
             if fifoFD >= 0 { Darwin.close(fifoFD) }
@@ -541,7 +912,7 @@ public enum AirlockClient {
     }
 
     private static func nudgeDaemon(reqID: String, notifyFIFO: String) {
-        let fd = Darwin.open(notifyFIFO, O_WRONLY | O_NONBLOCK)
+        let fd = Darwin.open(notifyFIFO, O_WRONLY | O_NONBLOCK | O_CLOEXEC)
         guard fd >= 0 else { return }
         defer { Darwin.close(fd) }
         let msg = Array((reqID + "\n").utf8)
@@ -559,6 +930,9 @@ public enum ShimManager {
         masterActive: Bool,
         writeValve: WriteValveState,
         keepAwake: KeepAwakeState = .off,
+        activeRequests: Int = 0,
+        queuedRequests: Int = 0,
+        maxConcurrentExec: Int = AirlockServer.defaultMaxDataConcurrency,
         activeBackgroundJobs: Int = 0,
         sleepAssertionActive: Bool = false,
         layout: AirlockLayout = AirlockLayout(),
@@ -631,6 +1005,9 @@ public enum ShimManager {
             keepAwake: keepAwake.manifestLabel(),
             keepAwakePreventDisplaySleep: policy.keepAwakePreventDisplaySleep,
             preventSleepDuringTasks: policy.preventSleepDuringTasks,
+            activeRequests: activeRequests,
+            queuedRequests: queuedRequests,
+            maxConcurrentExec: maxConcurrentExec,
             activeBackgroundJobs: activeBackgroundJobs,
             sleepAssertionActive: sleepAssertionActive,
             shimsDirectory: layout.shimsDir.path,
